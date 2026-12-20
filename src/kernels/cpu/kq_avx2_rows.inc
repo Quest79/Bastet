@@ -55,7 +55,9 @@ inline __m256i bytes_from_nibbles_32(const uint8_t* rsi) {
 // Signed int16 dot-add into int32: exact non-saturating accumulation for K-quant sub-block sums.
 // Keep `sc` as the second multiplicand (r/m256 operand) so spilled scales fold directly into vpdpwssd/vpmaddwd.
 inline __m256i kq_acc_i16(const __m256i acc, const __m256i p16, const __m256i sc) {
-#if BASALT_KQ_AVX2_VNNI
+#if defined(BASALT_KQ_AVX512_VNNI) && BASALT_KQ_AVX512_VNNI
+    return _mm256_dpwssd_epi32(acc, p16, sc);
+#elif BASALT_KQ_AVX2_VNNI
     return _mm256_dpwssd_avx_epi32(acc, p16, sc);
 #else
     return _mm256_add_epi32(acc, _mm256_madd_epi16(p16, sc));
@@ -66,7 +68,9 @@ inline __m256i kq_acc_i16(const __m256i acc, const __m256i p16, const __m256i sc
 // With |ax| <= 128 and sy in [-128, 127], pair products stay in [-32768, 32512] and never saturate vpmaddubsw, so
 // vpdpbusd produces the exact same 8 int32 sums as vpmaddubsw + vpmaddwd(ones).
 inline __m256 mul_sum_us8_pairs_float(const __m256i ax, const __m256i sy) {
-#if BASALT_KQ_AVX2_VNNI
+#if defined(BASALT_KQ_AVX512_VNNI) && BASALT_KQ_AVX512_VNNI
+    return _mm256_cvtepi32_ps(_mm256_dpbusd_epi32(_mm256_setzero_si256(), ax, sy));
+#elif BASALT_KQ_AVX2_VNNI
     return _mm256_cvtepi32_ps(_mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), ax, sy));
 #else
     const __m256i ones = _mm256_set1_epi16(1);

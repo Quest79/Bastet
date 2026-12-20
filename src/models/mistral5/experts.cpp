@@ -20,6 +20,16 @@
 #include <thread>
 #include <vector>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace basalt::models::mistral5 {
 namespace cpu = kernels::cpu;
 
@@ -38,6 +48,7 @@ struct TierExperts::Impl {
     unsigned long long* h_tab = nullptr;   // (0 for an expert the second card holds: the only ones its doorbell takes)
     std::vector<uint8_t> on_card;        // [layer * n_expert + e]
     std::vector<uint8_t> on_peer;        // [layer * n_expert + e] held by the layer's second card
+    std::vector<uint8_t> on_file;        // [layer * n_expert + e] mmap'd from file (not in VRAM/peer/RAM)
     std::vector<const uint8_t*> blob;    // [layer * n_expert + e] the host blob of an expert off the card
     bool tables = false;
     // the tier's own tables as the last rebuild read them. The places an expert has change in them, except the card slots'
@@ -69,6 +80,8 @@ struct TierExperts::Impl {
     std::vector<uint8_t> quant;          // [rows_cap] a row with a pair off the card
     std::vector<int32_t> uniq;           // [pairs] a layer's distinct choices
     std::vector<cpu::ExpertJobMulti> jobs;
+    std::vector<uint8_t> job_file;       // [pairs] 1 if jobs[j].blob is file-backed (mmap)
+    std::vector<uint8_t> done_buf;       // [pairs] reusable scratch for v8 mixed-format grouping
     std::vector<int> job_of;
     kernels::NativeExpertLayout layout{};   // the card's experts' kernels, which a second card runs too (same bits)
     std::vector<int32_t> kind;              // [pairs] a visit's pairs the second card computes (2)
@@ -110,6 +123,46 @@ struct TierExperts::Impl {
         std::atomic_ref<uint32_t>(bell->abort).store(1, std::memory_order_release);
     }
 
+    void run_cpu_jobs(int nj, const cpu::NativeFmt& f) {
+        if (nj <= 0) return;
+#ifdef _WIN32
+        // Partition in-place: RAM-resident jobs [0, n_ram) first, file-backed (mmap) jobs [n_ram, nj) last.
+        // Launching RAM jobs on the pool first lets the doorbell thread overlap PrefetchVirtualMemory (NVMe IO)
+        // with the worker threads' AVX-512 compute on RAM experts.
+        int n_ram = 0;
+        for (int i = 0; i < nj; ++i) {
+            if (!job_file[(size_t) i]) {
+                if (i != n_ram) {
+                    std::swap(jobs[(size_t) i], jobs[(size_t) n_ram]);
+                    std::swap(job_file[(size_t) i], job_file[(size_t) n_ram]);
+                }
+                ++n_ram;
+            }
+        }
+        const int n_file = nj - n_ram;
+        if (n_file > 0) {
+            WIN32_MEMORY_RANGE_ENTRY ranges[64];
+            ULONG n_pf = 0;
+            for (int j = n_ram; j < nj && n_pf < 64; ++j) {
+                ranges[n_pf].VirtualAddress = (PVOID) jobs[(size_t) j].blob;
+                ranges[n_pf].NumberOfBytes = (SIZE_T) (jobs[(size_t) j].fmt ? jobs[(size_t) j].fmt->bytes : f.bytes);
+                ++n_pf;
+            }
+            if (n_ram > 0) {
+                tier->pool()->start_split_multi_native(f, jobs.data(), n_ram);
+                if (n_pf > 0) (void) PrefetchVirtualMemory(GetCurrentProcess(), n_pf, ranges, 0);
+                tier->pool()->finish_split_multi_native();
+                tier->pool()->start_split_multi_native(f, jobs.data() + n_ram, n_file);
+                tier->pool()->finish_split_multi_native();
+                return;
+            }
+            if (n_pf > 0) (void) PrefetchVirtualMemory(GetCurrentProcess(), n_pf, ranges, 0);
+        }
+#endif
+        tier->pool()->start_split_multi_native(f, jobs.data(), nj);
+        tier->pool()->finish_split_multi_native();
+    }
+
     // On the doorbell's thread: the pool computes the layer's pairs off the card, each expert's rows in jobs of up to
     // cpu::MAXT, into the mapped rows of their pairs.
     void run(int layer, int rows, bool peer_only) {
@@ -142,6 +195,7 @@ struct TierExperts::Impl {
                     j = nj++;
                     jobs[(size_t) j] = cpu::ExpertJobMulti{};
                     jobs[(size_t) j].blob = blob[base + e];
+                    job_file[(size_t) j] = on_file[base + e];
                 }
                 cpu::ExpertJobMulti& job = jobs[(size_t) j];
                 job.nact[job.nt] = acts + (size_t) r * cpu::kNativeActBytes;
@@ -151,19 +205,16 @@ struct TierExperts::Impl {
             const cpu::NativeFmt& f = tier->fmt(layer);
             for (int r = 0; r < rows; ++r)
                 if (quant[(size_t) r]) cpu::native_quant_act(f, x_m + (size_t) r * width, acts + (size_t) r * cpu::kNativeActBytes);
-            if (nj > 0) {
-                tier->pool()->start_split_multi_native(f, jobs.data(), nj);
-                tier->pool()->finish_split_multi_native();
-            }
+            run_cpu_jobs(nj, f);
         } else {
             // v8 mixed-precision layer: group CPU jobs by activation format (gu_act).
             // MXFP4 and Q2_0 share GGML_TYPE_Q8_0, so they run together in ONE pool batch.
-            std::vector<uint8_t> done((size_t) n, 0);
+            std::fill_n(done_buf.begin(), (size_t) n, (uint8_t) 0);
             for (int p0 = 0; p0 < n; ++p0) {
-                if (done[(size_t) p0]) continue;
+                if (done_buf[(size_t) p0]) continue;
                 const int e0 = ids_m[p0];
                 if (peer_only || e0 < 0 || e0 >= n_expert || on_card[base + e0] || on_peer[base + e0]) {
-                    done[(size_t) p0] = 1;
+                    done_buf[(size_t) p0] = 1;
                     continue;
                 }
                 const cpu::NativeFmt& f0 = tier->fmt_at(layer, e0);
@@ -171,21 +222,22 @@ struct TierExperts::Impl {
                 std::fill(quant.begin(), quant.end(), 0);
                 int nj = 0;
                 for (int p = p0; p < n; ++p) {
-                    if (done[(size_t) p]) continue;
+                    if (done_buf[(size_t) p]) continue;
                     const int e = ids_m[p], r = p / k;
                     if (peer_only || e < 0 || e >= n_expert || on_card[base + e] || on_peer[base + e]) {
-                        done[(size_t) p] = 1;
+                        done_buf[(size_t) p] = 1;
                         continue;
                     }
                     const cpu::NativeFmt& fi = tier->fmt_at(layer, e);
                     if (fi.gu_act != f0.gu_act) continue;
-                    done[(size_t) p] = 1;
+                    done_buf[(size_t) p] = 1;
                     int& j = job_of[(size_t) e];
                     if (j < 0 || jobs[(size_t) j].nt == cpu::MAXT) {
                         j = nj++;
                         jobs[(size_t) j] = cpu::ExpertJobMulti{};
                         jobs[(size_t) j].blob = blob[base + e];
                         jobs[(size_t) j].fmt = &fi;
+                        job_file[(size_t) j] = on_file[base + e];
                     }
                     cpu::ExpertJobMulti& job = jobs[(size_t) j];
                     job.nact[job.nt] = acts + (size_t) r * cpu::kNativeActBytes;
@@ -194,10 +246,7 @@ struct TierExperts::Impl {
                 }
                 for (int r = 0; r < rows; ++r)
                     if (quant[(size_t) r]) cpu::native_quant_act(f0, x_m + (size_t) r * width, acts + (size_t) r * cpu::kNativeActBytes);
-                if (nj > 0) {
-                    tier->pool()->start_split_multi_native(f0, jobs.data(), nj);
-                    tier->pool()->finish_split_multi_native();
-                }
+                run_cpu_jobs(nj, f0);
             }
         }
         std::string err;
@@ -257,6 +306,7 @@ struct TierExperts::Impl {
     bool place(cudaStream_t stream, std::string& err) {
         bool changed = !tables;
         tables = false;   // a failed rebuild or upload must force a full write on retry
+        const auto& ram_tab = tier->ram_table();
         for (int l = 0; l < n_layers; ++l) {
             const size_t base = (size_t) l * n_expert;
             for (int e = 0; e < n_expert; ++e) {
@@ -279,6 +329,8 @@ struct TierExperts::Impl {
                 h_tab[base + e] = t;
                 on_card[base + e] = t != 0;
                 on_peer[base + e] = !s.dev && s.peer;
+                const bool in_ram = (base + e < ram_tab.size()) && ram_tab[base + e] >= 0;
+                on_file[base + e] = (!on_card[base + e] && !on_peer[base + e] && !in_ram) ? 1 : 0;
                 const unsigned long long r = on_peer[base + e] ? 0 : 1;
                 changed = changed || h_tab[tab_n() + base + e] != r;
                 h_tab[tab_n() + base + e] = r;
@@ -390,10 +442,13 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     const size_t tab_n = (size_t) p.n_layers * p.n_expert;
     p.on_card.assign(tab_n, 0);
     p.on_peer.assign(tab_n, 0);
+    p.on_file.assign(tab_n, 0);
     p.layout = kernels::native_expert_layout(39, 39, g.n_latent, g.n_ff_exp);
     kernels::native_expert_gateless(p.layout, g.clamp);
     p.blob.assign(tab_n, nullptr);
     p.jobs.resize((size_t) p.pairs);
+    p.job_file.assign((size_t) p.pairs, 0);
+    p.done_buf.assign((size_t) p.pairs, 0);
     p.job_of.assign((size_t) g.n_expert, -1);
     p.acts = (uint8_t*) platform::alloc_aligned((size_t) rows_cap * cpu::kNativeActBytes, 64);
     const unsigned mapped = cudaHostAllocMapped | cudaHostAllocPortable;

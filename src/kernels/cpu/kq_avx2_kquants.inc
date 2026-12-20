@@ -90,6 +90,41 @@ void q2k_dot(const block_q2_K* x, int nb, const void* const* act, float* res) {
         const __m256i lut0 = _mm256_unpacklo_epi16(p01, p23);
         const __m256i lut1 = _mm256_unpackhi_epi16(p01, p23);
 
+#if defined(BASALT_KQ_AVX512_VNNI) && BASALT_KQ_AVX512_VNNI
+        // True 512-bit ZMM AVX-512 VNNI path: 1 weight load + 4 LUT shuffles + 4 vpdpbusd per token.
+        // Bit-exact with the AVX2 path: low 256-bit half holds elements [0..127], high half holds [128..255].
+        const __m512i m3_512 = _mm512_set1_epi8(3);
+        const __m512i lut = _mm512_inserti64x4(_mm512_castsi256_si512(lut0), lut1, 1);
+        const __m512i q2 = _mm512_loadu_si512((const void*) x[i].qs);
+        const __m512i w0 = _mm512_shuffle_epi8(lut, _mm512_and_si512(q2, m3_512));
+        const __m512i w1 =
+            _mm512_shuffle_epi8(_mm512_bsrli_epi128(lut, 4), _mm512_and_si512(_mm512_srli_epi16(q2, 2), m3_512));
+        const __m512i w2 =
+            _mm512_shuffle_epi8(_mm512_bsrli_epi128(lut, 8), _mm512_and_si512(_mm512_srli_epi16(q2, 4), m3_512));
+        const __m512i w3 =
+            _mm512_shuffle_epi8(_mm512_bsrli_epi128(lut, 12), _mm512_and_si512(_mm512_srli_epi16(q2, 6), m3_512));
+
+        for (int t = 0; t < NT; ++t) {
+            const block_q8_K* y = (const block_q8_K*) ((const uint8_t*) act[t] + y_off);
+            const uint8_t* yq = (const uint8_t*) y->qs;
+            const __m512i y0 = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_loadu_si256((const __m256i*) (yq + 0))),
+                                                  _mm256_loadu_si256((const __m256i*) (yq + 128)), 1);
+            const __m512i y1 = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_loadu_si256((const __m256i*) (yq + 32))),
+                                                  _mm256_loadu_si256((const __m256i*) (yq + 160)), 1);
+            const __m512i y2 = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_loadu_si256((const __m256i*) (yq + 64))),
+                                                  _mm256_loadu_si256((const __m256i*) (yq + 192)), 1);
+            const __m512i y3 = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_loadu_si256((const __m256i*) (yq + 96))),
+                                                  _mm256_loadu_si256((const __m256i*) (yq + 224)), 1);
+            const __m512i z = _mm512_setzero_si512();
+            __m512i a0 = _mm512_dpbusd_epi32(z, w0, y0);
+            __m512i a1 = _mm512_dpbusd_epi32(z, w1, y1);
+            a0 = _mm512_dpbusd_epi32(a0, w2, y2);
+            a1 = _mm512_dpbusd_epi32(a1, w3, y3);
+            const __m512i sum512 = _mm512_add_epi32(a0, a1);
+            const __m256i sumi = _mm256_add_epi32(_mm512_castsi512_si256(sum512), _mm512_extracti64x4_epi64(sum512, 1));
+            acc.fmadd(t, _mm256_set1_ps(y->d * xd), _mm256_cvtepi32_ps(sumi));
+        }
+#else
         const __m256i q2_0 = _mm256_loadu_si256((const __m256i*) (x[i].qs + 0));
         const __m256i q2s0 = _mm256_shuffle_epi8(lut0, _mm256_and_si256(q2_0, m3));
         const __m256i q2s1 =
@@ -141,6 +176,7 @@ void q2k_dot(const block_q2_K* x, int nb, const void* const* act, float* res) {
 #endif
             acc.fmadd(t, _mm256_set1_ps(y->d * xd), _mm256_cvtepi32_ps(sumi));
         }
+#endif
     }
     for (int t = 0; t < NT; ++t) res[t] = hsum_float_8(acc.load(t));
     }
