@@ -17,6 +17,7 @@
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/batch_rows.hpp"
 #include "basalt/model/flag_defaults.hpp"
@@ -29,6 +30,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <iterator>
 
 namespace basalt::models::mistral5 {
@@ -59,6 +61,7 @@ constexpr int kTypeMxfp8 = 46;
 
 uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t) (K / 128) * 132; }
 uint64_t iq4_nl_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t) (K / 32) * 18; }
+uint64_t iq4_xs_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t) (K / 256) * 136; }
 
 }  // namespace
 
@@ -90,9 +93,9 @@ std::string& draft_vocab_file() {
     return path;
 }
 
-bool& dense_iq4_flag() {
-    static bool enabled = false;
-    return enabled;
+DenseQuant& dense_quant_flag() {
+    static DenseQuant fmt = DenseQuant::Mxfp8;
+    return fmt;
 }
 
 // The MTP head's tokens: --draft-vocab, else the shipped list (one for another vocabulary is skipped); `none` or no list
@@ -197,8 +200,17 @@ bool Mistral5Model::mx8(const std::string& name, int64_t rows, int64_t K, core::
         err = name + (t ? " is not MXFP8 [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
         return false;
     }
-    const bool use_iq4 = dense_iq4_ && allow_iq4;
-    const uint64_t dst_bytes = use_iq4 ? iq4_nl_bytes(rows, K) : t->bytes;
+    DenseQuant fmt = DenseQuant::Mxfp8;
+    if (allow_iq4) {
+        if (dense_quant_ == DenseQuant::Iq4Xs) {
+            fmt = (K % 256 == 0) ? DenseQuant::Iq4Xs : DenseQuant::Iq4Nl;
+        } else if (dense_quant_ == DenseQuant::Iq4Nl) {
+            fmt = DenseQuant::Iq4Nl;
+        }
+    }
+    const uint64_t dst_bytes = fmt == DenseQuant::Iq4Xs   ? iq4_xs_bytes(rows, K)
+                               : fmt == DenseQuant::Iq4Nl ? iq4_nl_bytes(rows, K)
+                                                          : t->bytes;
     void* p = device_buf(dst_bytes);
     if (!p) {
         err = "out of device memory loading " + name;
@@ -210,9 +222,10 @@ bool Mistral5Model::mx8(const std::string& name, int64_t rows, int64_t K, core::
     it.bytes = t->bytes;
     it.dev = p;
     it.device = device_;
-    if (use_iq4) it.conv = core::Conv::Mxfp8ToIq4Nl;
+    if (fmt == DenseQuant::Iq4Xs) it.conv = core::Conv::Mxfp8ToIq4Xs;
+    else if (fmt == DenseQuant::Iq4Nl) it.conv = core::Conv::Mxfp8ToIq4Nl;
     reads.add(it);
-    m = {static_cast<const uint8_t*>(p), rows, K, use_iq4};
+    m = {static_cast<const uint8_t*>(p), rows, K, fmt};
     weight_bytes_ += dst_bytes;
     return true;
 }
@@ -281,8 +294,17 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     const std::string& path = req.paths.front();
     if (!open_pack(path, pack_, err)) return {model::Status::Error, "mistral5: " + err};
     flags_ = req;
-    dense_iq4_ = dense_iq4_flag();
-    if (dense_iq4_) basalt::log::info("basalt mistral5", "dense weights: IQ4_NL (4.5 bpw on-load from MXFP8; output head stays MXFP8)");
+    dense_quant_ = dense_quant_flag();
+    if (dense_quant_ == DenseQuant::Iq4Nl) {
+        basalt::log::info("basalt mistral5", "dense weights: IQ4_NL (4.5 bpw on-load from MXFP8; output head stays MXFP8)");
+    } else if (dense_quant_ == DenseQuant::Iq4Xs) {
+        const char* env_mma = std::getenv("MMVQ_MMA");
+        const bool want_mma = (env_mma && env_mma[0] == '1' && env_mma[1] == '\0');
+        if (want_mma) basalt::kernels::native_mmvq_set_mma(true);
+        basalt::log::info("basalt mistral5",
+                          "dense weights: IQ4_XS (4.25 bpw on-load from MXFP8, int8 MMA %s; output head stays MXFP8)",
+                          (want_mma && basalt::kernels::native_mmvq_mma_available()) ? "ON" : "OFF");
+    }
     // the MTP block's experts are the pack's last layer: without the drafter nothing reads them, so the tier leaves them out
     // (idea from #3131 by Amekn)
     if (pack_.geo.mtp_layers == 0 || req.spec < 2) pack_.experts.resize((size_t) pack_.geo.n_moe);
@@ -538,7 +560,7 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
     tier_ = std::make_unique<core::ExpertTier>(std::move(s));
     core::ExpertTier::Reserve res;
     res.copies = need;
-    if (any_v8 || dense_iq4_) {
+    if (any_v8 || dense_iq4()) {
         // v8 mixed-precision and --dense-quant iq4_nl packs run decode-window prefill instead of PromptPath MXFP4
         // staging, so VRAM homes do not need to reserve PromptPath buffers or 2-layer off-card staging and avoid
         // duplicating hot experts in RAM. Keep 1280 MiB extra headroom for WDDM host-VMM page tables and KV growth.

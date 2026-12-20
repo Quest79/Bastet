@@ -28,11 +28,14 @@ constexpr int kMaxDrafts = 3;
 // are given rows kDraftCtxMin at a time
 constexpr int64_t kDraftCtxRows = 512, kDraftCtxPromptRows = 384, kDraftCtxMin = 4;
 
-/// An MXFP8 (type 46) or on-load IQ4_NL (type 20) matrix [rows][K] on the card.
+/// Quantization format for Mistral 5 dense GPU matrices (output head always stays MXFP8).
+enum class DenseQuant : uint8_t { Mxfp8, Iq4Nl, Iq4Xs };
+
+/// An MXFP8 (type 46), on-load IQ4_NL (type 20), or on-load IQ4_XS (type 23) matrix [rows][K] on the card.
 struct Mx8 {
     const uint8_t* w = nullptr;
     int64_t rows = 0, K = 0;
-    bool iq4_nl = false;
+    DenseQuant quant = DenseQuant::Mxfp8;
 };
 /// A BF16 matrix [rows][K] on the card.
 struct Bf16 {
@@ -148,7 +151,8 @@ public:
     /// Device bytes KV growth leaves free for a prompt chunk: a full-width chunk's buffers and the staging of the experts
     /// off the card, less what the open prompt path already holds; 0 when the card holds only copies, which a prompt
     /// borrows instead.
-    bool dense_iq4() const { return dense_iq4_; }
+    bool dense_iq4() const { return dense_quant_ != DenseQuant::Mxfp8; }
+    DenseQuant dense_quant() const { return dense_quant_; }
     uint64_t prompt_room() const;
 
 private:
@@ -169,7 +173,7 @@ private:
     std::vector<BlockWeights> blocks_;
     MtpWeights mtp_w_;
     bool mtp_ = false;
-    bool dense_iq4_ = false;
+    DenseQuant dense_quant_ = DenseQuant::Mxfp8;
     int drafts_ = 0;
     std::vector<void*> dev_;
     uint16_t* embd_host_ = nullptr;
@@ -206,8 +210,8 @@ private:
 
 /// --draft-vocab FILE (empty: the shipped list; `none`: the whole head), set while the flags are read.
 std::string& draft_vocab_file();
-/// --dense-quant iq4_nl (on-load MXFP8 -> IQ4_NL for dense GPU weights), set while the flags are read.
-bool& dense_iq4_flag();
+/// --dense-quant mxfp8|iq4_nl|iq4_xs (on-load MXFP8 -> IQ4_NL/IQ4_XS for dense GPU weights), set while the flags are read.
+DenseQuant& dense_quant_flag();
 /// A session over `model`; null with `err` set.
 std::unique_ptr<model::ModelSession> make_session(Mistral5Model& model, std::string& err);
 /// The device bytes of a position's cells (every cache's, side by side) and of a slot's own state and graphs.

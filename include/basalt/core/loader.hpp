@@ -35,6 +35,7 @@ enum class Conv : uint8_t {
     Bf16ToQ8_0,     ///< bf16 -> ggml's block_q8_0 (34 bytes per 32 elements), rounded as quantize_bf16_q8_0
     Bf16ToQ4_0,     ///< bf16 -> ggml's block_q4_0 (18 bytes per 32 elements), rounded as quantize_bf16_q4_0
     Mxfp8ToIq4Nl,   ///< block_mxfp8 (132 bytes / 128 elems) -> 4 x block_iq4_nl (72 bytes / 128 elems)
+    Mxfp8ToIq4Xs,   ///< 2 x block_mxfp8 (264 bytes / 256 elems) -> block_iq4_xs (136 bytes / 256 elems)
 };
 
 /// The bytes a converted range of `in` file bytes takes at its destination.
@@ -50,6 +51,9 @@ void quantize_bf16_q4_0(const uint16_t* bf16, uint64_t n, uint8_t* blocks);
 /// `n_blocks128` MXFP8 128-element blocks (132 bytes each: 4 UE8M0 scales + 128 E4M3FN codes) ->
 /// `4 * n_blocks128` ggml block_iq4_nl blocks (18 bytes per 32 elements, 72 bytes per 128 elements).
 void quantize_mxfp8_iq4_nl(const uint8_t* mxfp8, uint64_t n_blocks128, uint8_t* blocks);
+/// `n_blocks256` pairs of MXFP8 128-element blocks (264 bytes per 256 elements) ->
+/// `n_blocks256` ggml block_iq4_xs blocks (136 bytes per 256 elements, 4.25 bpw).
+void quantize_mxfp8_iq4_xs(const uint8_t* mxfp8, uint64_t n_blocks256, uint8_t* blocks);
 
 struct LoadItem {
     static constexpr uint64_t kOut = ~0ull;   ///< `count`: what the item adds to the bar is its destination bytes

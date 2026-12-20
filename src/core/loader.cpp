@@ -83,6 +83,10 @@ void convert(Conv conv, const uint8_t* src, uint64_t n, uint8_t* out) {
             quantize_mxfp8_iq4_nl(src, n / 132, out);
             break;
         }
+        case Conv::Mxfp8ToIq4Xs: {
+            quantize_mxfp8_iq4_xs(src, n / 264, out);
+            break;
+        }
     }
 }
 
@@ -95,6 +99,7 @@ uint64_t conv_unit(Conv c) {   // the bytes of one source element (of a block, f
         case Conv::Bf16ToQ8_0:
         case Conv::Bf16ToQ4_0: return 64;
         case Conv::Mxfp8ToIq4Nl: return 132;
+        case Conv::Mxfp8ToIq4Xs: return 264;
         default: return 1;
     }
 }
@@ -110,6 +115,7 @@ uint64_t conv_out_bytes(Conv conv, uint64_t in) {
         case Conv::Bf16ToQ8_0: return in / 64 * 34;
         case Conv::Bf16ToQ4_0: return in / 64 * 18;
         case Conv::Mxfp8ToIq4Nl: return in / 132 * 72;
+        case Conv::Mxfp8ToIq4Xs: return in / 264 * 136;
         default: return in;
     }
 }
@@ -214,6 +220,84 @@ void quantize_mxfp8_iq4_nl(const uint8_t* mxfp8, uint64_t n_blocks128, uint8_t* 
             std::memcpy(dst, &hd, 2);
             for (int j = 0; j < 16; ++j) dst[2 + j] = (uint8_t) (q[j] | (q[j + 16] << 4));
         }
+    }
+}
+
+void quantize_mxfp8_iq4_xs(const uint8_t* mxfp8, uint64_t n_blocks256, uint8_t* blocks) {
+    const float* e4m3 = e4m3_f32_table();
+    for (uint64_t b = 0; b < n_blocks256; ++b) {
+        const uint8_t* src2 = mxfp8 + b * 264;
+        uint8_t* dst = blocks + b * 136;
+        float x[8][32];
+        float scales[8];
+        float max_abs_scale = 0.0f;
+        float amax_scale = 0.0f;
+        for (int ib = 0; ib < 8; ++ib) {
+            const uint8_t* src = src2 + (ib >> 2) * 132;
+            const int g = ib & 3;
+            const float sc = ue8m0_to_f32(src[g]);
+            const uint8_t* codes = src + 4 + g * 32;
+            float max_abs = 0.0f, amax = 0.0f;
+            for (int i = 0; i < 32; ++i) {
+                const float v = sc * e4m3[codes[i]];
+                x[ib][i] = v;
+                const float av = std::fabs(v);
+                if (av > max_abs) {
+                    max_abs = av;
+                    amax = v;
+                }
+            }
+            if (max_abs == 0.0f) {
+                scales[ib] = 0.0f;
+                continue;
+            }
+            float d = amax / -127.0f;
+            for (int pass = 0; pass < 2; ++pass) {
+                const float id = d != 0.0f ? 1.0f / d : 0.0f;
+                float sum_xq = 0.0f, sum_qq = 0.0f;
+                for (int i = 0; i < 32; ++i) {
+                    const uint8_t idx = nearest_iq4_nl(x[ib][i] * id);
+                    const float c = (float) kIq4NlVals[idx];
+                    sum_xq += x[ib][i] * c;
+                    sum_qq += c * c;
+                }
+                if (sum_qq > 0.0f) d = sum_xq / sum_qq;
+            }
+            scales[ib] = d;
+            const float ad = std::fabs(d);
+            if (ad > max_abs_scale) {
+                max_abs_scale = ad;
+                amax_scale = d;
+            }
+        }
+        if (max_abs_scale == 0.0f) {
+            std::memset(dst, 0, 8);
+            std::memset(dst + 8, 0x88, 128);
+            continue;
+        }
+        // Signed 6-bit sub-block scale ls - 32 lies in [-32, +31]; d = amax_scale / -32 maps the largest sub-block to -32.
+        const float d_super = amax_scale / -32.0f;
+        const uint16_t hd = basalt::kernels::f16_from_f32(d_super);
+        const float d_q = basalt::kernels::f32_from_f16(hd);
+        const float inv_dq = d_q != 0.0f ? 1.0f / d_q : 0.0f;
+        uint16_t scales_h = 0;
+        uint8_t scales_l[4] = {0, 0, 0, 0};
+        uint8_t* qs = dst + 8;
+        for (int ib = 0; ib < 8; ++ib) {
+            int ls = (int) std::lround(scales[ib] * inv_dq) + 32;
+            ls = std::clamp(ls, 0, 63);
+            scales_l[ib >> 1] |= (uint8_t) ((ls & 0x0f) << (4 * (ib & 1)));
+            scales_h |= (uint16_t) (((ls >> 4) & 0x03) << (2 * ib));
+            const float dl = d_q * (float) (ls - 32);
+            const float idl = dl != 0.0f ? 1.0f / dl : 0.0f;
+            uint8_t q[32];
+            for (int i = 0; i < 32; ++i) q[i] = nearest_iq4_nl(x[ib][i] * idl);
+            uint8_t* qdst = qs + 16 * ib;
+            for (int j = 0; j < 16; ++j) qdst[j] = (uint8_t) (q[j] | (q[j + 16] << 4));
+        }
+        std::memcpy(dst, &hd, 2);
+        std::memcpy(dst + 2, &scales_h, 2);
+        std::memcpy(dst + 4, scales_l, 4);
     }
 }
 

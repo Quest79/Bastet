@@ -83,7 +83,10 @@ public:
             return true;
         }
         if (row.id == model::Flag::dense_quant) {
-            dense_iq4_flag() = (std::string_view(value.text) == "iq4_nl");
+            const std::string_view v(value.text);
+            dense_quant_flag() = v == "iq4_xs"   ? DenseQuant::Iq4Xs
+                                 : v == "iq4_nl" ? DenseQuant::Iq4Nl
+                                                 : DenseQuant::Mxfp8;
             return true;
         }
         return false;

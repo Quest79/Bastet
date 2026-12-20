@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 1b3b3d91203f056471a77d5b678eef1f9f8aa25d23920db8a469a4d64f654b38
+// table sha256 9640593a33401d583761f2664b95f31c194ce5ae76e8d77012ee48101e825c5f
 // models sha256 8da994fe0592292e7c7495e7cb43c620003b2486c91f23dd4f61484972a11b07
 //
 // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
@@ -31,7 +31,7 @@ BASALT_FLAG(conversation_idle_seconds, "--conversation-idle-seconds", Int, true,
 BASALT_FLAG(cvec_dir, "--cvec-dir", Custom, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(cvec_mode, "--cvec-mode", Choice, false, false, 0x1, 0x0, 0, "project|add", "--cvec-mode: add or project, got '{value}'", "basalt")
 BASALT_FLAG(decode_timing, "--decode-timing", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
-BASALT_FLAG(dense_quant, "--dense-quant", Choice, false, false, 0x200, 0x0, 0, "mxfp8|iq4_nl", "--dense-quant: mxfp8 or iq4_nl", "basalt")
+BASALT_FLAG(dense_quant, "--dense-quant", Choice, false, false, 0x200, 0x0, 0, "mxfp8|iq4_nl|iq4_xs", "--dense-quant: mxfp8, iq4_nl or iq4_xs", "basalt")
 BASALT_FLAG(diag_batch_check, "--diag-batch-check", Switch, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(diag_drafter_gpu, "--diag-drafter-gpu", Int, false, false, 0x2, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(diag_dump, "--diag-dump", String, true, false, 0x0, 0x0, 0, "", "", "basalt")

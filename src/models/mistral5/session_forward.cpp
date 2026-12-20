@@ -106,7 +106,14 @@ void Session::mx8(Work& w, const Mx8& m, const float* x, int rows, float* y, boo
         return;
     }
     if (quantize) bk::native_quantize_q8_1(x, w.xq, (int) m.K, rows, stream_);
-    if (m.iq4_nl) {
+    if (m.quant == DenseQuant::Iq4Xs) {
+        const size_t xq_row_bytes = (size_t) (m.K / 32) * 36;
+        for (int r0 = 0; r0 < rows; r0 += 8) {
+            const int rc = std::min(8, rows - r0);
+            bk::native_iq4_xs_mmvq(m.w, static_cast<const uint8_t*>(w.xq) + (size_t) r0 * xq_row_bytes,
+                                   y + (size_t) r0 * m.rows, (int) m.K, (int) m.rows, rc, stream_);
+        }
+    } else if (m.quant == DenseQuant::Iq4Nl) {
         const size_t xq_row_bytes = (size_t) (m.K / 32) * 36;
         for (int r0 = 0; r0 < rows; r0 += 8) {
             const int rc = std::min(8, rows - r0);
@@ -270,8 +277,11 @@ void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, flo
     const int E = g_.n_embd, LT = g_.n_latent, k = g_.n_used;
     if (!prompt_rows(rows) && ring && m_.experts()->off_card())
         m_.experts()->merge(mw.layer, rows, w.ids, w.ex_rows, stream_, warm ? warm->w : nullptr,
-                            warm ? (warm->iq4_nl ? (size_t) warm->rows * (size_t) (warm->K / 32) * 18
-                                                 : (size_t) warm->rows * (size_t) (warm->K / 128) * 132)
+                            warm ? (warm->quant == DenseQuant::Iq4Xs
+                                        ? (size_t) warm->rows * (size_t) (warm->K / 256) * 136
+                                        : warm->quant == DenseQuant::Iq4Nl
+                                              ? (size_t) warm->rows * (size_t) (warm->K / 32) * 18
+                                              : (size_t) warm->rows * (size_t) (warm->K / 128) * 132)
                                  : 0);
     else if (!prompt_rows(rows) && m_.experts()->off_card() && m_.experts()->peer())
         m_.experts()->merge_peer(mw.layer, rows, w.ids, w.ex_rows, stream_);

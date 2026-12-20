@@ -135,7 +135,7 @@
 "                       DFlash 2 block behind it, the default on one card or beside a peer when the pack has the section;\n"
 "                       not with a layer split), dflash2 (the plain block drafter, the default otherwise) or mtp\n"
 "  --dmtp-weights FORMAT  the dmtp drafter's projections: nvfp4 (default) or bf16 (an A/B arm)\n"
-"  --dense-quant FORMAT Mistral 5 dense GPU weights (attention, GDP, shared/dense FFN): mxfp8 (default) or iq4_nl (4.5 bpw on-load, saves ~1.43 GiB VRAM for +16 expert homes/layer)\n"
+"  --dense-quant FORMAT Mistral 5 dense GPU weights (attention, GDP, shared/dense FFN): mxfp8 (default), iq4_nl (4.5 bpw), or iq4_xs (4.25 bpw + int8 MMA tensor cores)\n"
 "  --draft-vocab FILE   the token list the drafter's head scores instead of the model's own: a text\n"
 "                       list of ids where the engine ships one (none = every token), else int32 ids as\n"
 "                       the converter's --draft-vocab takes them, in place of the pack's list (a\n"
