@@ -15,6 +15,8 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <thread>
@@ -92,8 +94,29 @@ struct TierExperts::Impl {
     std::condition_variable nap_cv;
     mutable std::mutex err_mu;
     std::string error;
+    std::string prof_path;
+    std::vector<uint64_t> prof_raw;      // [learn_layers * n_expert]
+    std::vector<uint64_t> prof_rank_w;   // [learn_layers * n_expert] weighted by (k - slot)
+    uint64_t prof_tokens = 0;
 
     ~Impl() {
+        if (!prof_path.empty() && prof_tokens > 0 && !prof_raw.empty()) {
+            if (FILE* f = std::fopen(prof_path.c_str(), "w")) {
+                std::fprintf(f, "# tokens=%llu layers=%d experts=%d k=%d\n",
+                             (unsigned long long) prof_tokens, learn_layers, n_expert, k);
+                std::fprintf(f, "layer,expert,raw_hits,rank_weighted\n");
+                for (int l = 0; l < learn_layers; ++l) {
+                    const size_t off = (size_t) l * n_expert;
+                    for (int e = 0; e < n_expert; ++e) {
+                        if (prof_raw[off + e] > 0)
+                            std::fprintf(f, "%d,%d,%llu,%llu\n", l, e,
+                                         (unsigned long long) prof_raw[off + e],
+                                         (unsigned long long) prof_rank_w[off + e]);
+                    }
+                }
+                std::fclose(f);
+            }
+        }
         if (server.joinable()) {
             std::atomic_ref<uint32_t>(bell->abort).store(1, std::memory_order_release);
             stop.store(true, std::memory_order_seq_cst);
@@ -391,6 +414,23 @@ struct TierExperts::Impl {
             return false;
         }
         const int n = log_rows * k;
+        if (!prof_path.empty()) {
+            for (int r = 0; r < log_rows; ++r) {
+                if (!row_kept[r]) continue;
+                ++prof_tokens;
+                for (int l = 0; l < learn_layers; ++l) {
+                    const int32_t* row_ids = h_log + (size_t) l * pairs + (size_t) r * k;
+                    const size_t off = (size_t) l * n_expert;
+                    for (int j = 0; j < k; ++j) {
+                        const int32_t e = row_ids[j];
+                        if (e >= 0 && e < n_expert) {
+                            prof_raw[off + e] += 1;
+                            prof_rank_w[off + e] += (uint64_t) (k - j);
+                        }
+                    }
+                }
+            }
+        }
         tier->begin_token(log_rows);
         for (int l = 0; l < learn_layers; ++l) {   // the MTP block's experts move with the main layers' only
             const int32_t* ids = h_log + (size_t) l * pairs;
@@ -433,6 +473,11 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     p.k = g.n_used;
     p.width = g.n_latent;
     p.rows_cap = rows_cap;
+    if (const char* env_prof = std::getenv("BASALT_PROFILE_EXPERTS"); env_prof && env_prof[0] != '\0') {
+        p.prof_path = env_prof;
+        p.prof_raw.assign((size_t) m.pack().experts.size() * g.n_expert, 0);
+        p.prof_rank_w.assign((size_t) m.pack().experts.size() * g.n_expert, 0);
+    }
     p.pairs = rows_cap * g.n_used;
     p.quant.assign((size_t) rows_cap, 0);
     p.row_kept.assign((size_t) rows_cap, 0);
