@@ -58,6 +58,7 @@ constexpr int kTypeBF16 = 30;
 constexpr int kTypeMxfp8 = 46;
 
 uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t) (K / 128) * 132; }
+uint64_t iq4_nl_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t) (K / 32) * 18; }
 
 }  // namespace
 
@@ -87,6 +88,11 @@ bool Mistral5Model::experts_off() const { return experts_ && experts_->off_card(
 std::string& draft_vocab_file() {
     static std::string path;
     return path;
+}
+
+bool& dense_iq4_flag() {
+    static bool enabled = false;
+    return enabled;
 }
 
 // The MTP head's tokens: --draft-vocab, else the shipped list (one for another vocabulary is skipped); `none` or no list
@@ -185,13 +191,15 @@ float* Mistral5Model::small(const std::string& name, uint64_t floats, core::Load
 }
 
 bool Mistral5Model::mx8(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mx8& m,
-                        std::string& err) {
+                        std::string& err, bool allow_iq4) {
     const TensorRef* t = pack_.find(name);
     if (!t || t->type != kTypeMxfp8 || K % 128 || rows % 16 || t->bytes != mx8_bytes(rows, K)) {
         err = name + (t ? " is not MXFP8 [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
         return false;
     }
-    void* p = device_buf(t->bytes);
+    const bool use_iq4 = dense_iq4_ && allow_iq4;
+    const uint64_t dst_bytes = use_iq4 ? iq4_nl_bytes(rows, K) : t->bytes;
+    void* p = device_buf(dst_bytes);
     if (!p) {
         err = "out of device memory loading " + name;
         return false;
@@ -202,9 +210,10 @@ bool Mistral5Model::mx8(const std::string& name, int64_t rows, int64_t K, core::
     it.bytes = t->bytes;
     it.dev = p;
     it.device = device_;
+    if (use_iq4) it.conv = core::Conv::Mxfp8ToIq4Nl;
     reads.add(it);
-    m = {static_cast<const uint8_t*>(p), rows, K};
-    weight_bytes_ += t->bytes;
+    m = {static_cast<const uint8_t*>(p), rows, K, use_iq4};
+    weight_bytes_ += dst_bytes;
     return true;
 }
 
@@ -272,6 +281,8 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     const std::string& path = req.paths.front();
     if (!open_pack(path, pack_, err)) return {model::Status::Error, "mistral5: " + err};
     flags_ = req;
+    dense_iq4_ = dense_iq4_flag();
+    if (dense_iq4_) basalt::log::info("basalt mistral5", "dense weights: IQ4_NL (4.5 bpw on-load from MXFP8; output head stays MXFP8)");
     // the MTP block's experts are the pack's last layer: without the drafter nothing reads them, so the tier leaves them out
     // (idea from #3131 by Amekn)
     if (pack_.geo.mtp_layers == 0 || req.spec < 2) pack_.experts.resize((size_t) pack_.geo.n_moe);
@@ -315,7 +326,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         embd_dev_ = static_cast<uint16_t*>(embd.dev);
         reads.add(it);
     }
-    if (!mx8("output", V, E, reads, file, head_, err) || !(output_norm_ = small("output_norm", (uint64_t) E, reads, file, err)) ||
+    if (!mx8("output", V, E, reads, file, head_, err, false) || !(output_norm_ = small("output_norm", (uint64_t) E, reads, file, err)) ||
         !(readout_ = small("readout", kStreams, reads, file, err)))
         return fail(err);
 
@@ -527,11 +538,11 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
     tier_ = std::make_unique<core::ExpertTier>(std::move(s));
     core::ExpertTier::Reserve res;
     res.copies = need;
-    if (any_v8) {
-        // v8 mixed-precision packs run decode-window prefill instead of PromptPath MXFP4 staging, so VRAM homes
-        // do not need to reserve PromptPath buffers or 2-layer off-card staging and avoid duplicating hot experts in RAM.
-        // Keep 1024 MiB extra headroom for WDDM host-VMM page tables, MTP modules, and KV-cell growth (homes cannot lend).
-        res.homes = need + (1024ull << 20);
+    if (any_v8 || dense_iq4_) {
+        // v8 mixed-precision and --dense-quant iq4_nl packs run decode-window prefill instead of PromptPath MXFP4
+        // staging, so VRAM homes do not need to reserve PromptPath buffers or 2-layer off-card staging and avoid
+        // duplicating hot experts in RAM. Keep 1280 MiB extra headroom for WDDM host-VMM page tables and KV growth.
+        res.homes = need + (1280ull << 20);
         res.per_off = 0;
         res.beside_homes = res.homes > kModuleRoom ? res.homes - kModuleRoom : 0;
     } else {

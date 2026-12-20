@@ -79,6 +79,10 @@ void convert(Conv conv, const uint8_t* src, uint64_t n, uint8_t* out) {
             }
             break;
         }
+        case Conv::Mxfp8ToIq4Nl: {
+            quantize_mxfp8_iq4_nl(src, n / 132, out);
+            break;
+        }
     }
 }
 
@@ -90,6 +94,7 @@ uint64_t conv_unit(Conv c) {   // the bytes of one source element (of a block, f
         case Conv::Bf16ToF32: return 2;
         case Conv::Bf16ToQ8_0:
         case Conv::Bf16ToQ4_0: return 64;
+        case Conv::Mxfp8ToIq4Nl: return 132;
         default: return 1;
     }
 }
@@ -104,7 +109,111 @@ uint64_t conv_out_bytes(Conv conv, uint64_t in) {
         case Conv::Bf16ToF32: return in * 2;
         case Conv::Bf16ToQ8_0: return in / 64 * 34;
         case Conv::Bf16ToQ4_0: return in / 64 * 18;
+        case Conv::Mxfp8ToIq4Nl: return in / 132 * 72;
         default: return in;
+    }
+}
+
+namespace {
+
+inline const float* e4m3_f32_table() {
+    static const struct Table {
+        float v[256];
+        Table() {
+            for (int i = 0; i < 256; ++i) {
+                const int s = (i >> 7) & 1;
+                const int e = (i >> 3) & 0xF;
+                const int m = i & 0x7;
+                float val = 0.0f;
+                if (e == 15 && m == 7) {
+                    val = 0.0f;   // OCP E4M3FN NaN -> 0
+                } else if (e == 0) {
+                    val = std::ldexp((float) m, -9);   // subnormal: m * 2^-3 * 2^-6
+                } else {
+                    val = std::ldexp(1.0f + (float) m * 0.125f, e - 7);
+                }
+                v[i] = s ? -val : val;
+            }
+        }
+    } t;
+    return t.v;
+}
+
+inline float ue8m0_to_f32(uint8_t u) {
+    if (u == 0xFFu) return 0.0f;
+    const uint32_t bits = u == 0u ? 0x00400000u : ((uint32_t) u << 23);
+    float f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+}
+
+constexpr int8_t kIq4NlVals[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+// Midpoints between consecutive kIq4NlVals entries (multiplied by 2 to keep exact):
+// [-231, -187, -148, -114, -84, -57, -32, -9, 14, 38, 63, 91, 122, 158, 202] -> divide by 2
+constexpr float kIq4NlMid[15] = {-115.5f, -93.5f, -74.0f, -57.0f, -42.0f, -28.5f, -16.0f, -4.5f,
+                                  7.0f,   19.0f,  31.5f,  45.5f,  61.0f,  79.0f,  101.0f};
+
+inline uint8_t nearest_iq4_nl(float v) {
+    // 4-step binary search on 15 sorted midpoints (branchless-friendly, exact nearest codebook entry)
+    int lo = 0, hi = 15;
+    while (lo < hi) {
+        const int mid = (lo + hi) >> 1;
+        if (v > kIq4NlMid[mid]) lo = mid + 1;
+        else hi = mid;
+    }
+    return (uint8_t) lo;
+}
+
+}  // namespace
+
+void quantize_mxfp8_iq4_nl(const uint8_t* mxfp8, uint64_t n_blocks128, uint8_t* blocks) {
+    const float* e4m3 = e4m3_f32_table();
+    for (uint64_t b = 0; b < n_blocks128; ++b) {
+        const uint8_t* src = mxfp8 + b * 132;
+        uint8_t* dst_base = blocks + b * 72;
+        for (int g = 0; g < 4; ++g) {
+            const float sc = ue8m0_to_f32(src[g]);
+            const uint8_t* codes = src + 4 + g * 32;
+            uint8_t* dst = dst_base + g * 18;
+            float x[32];
+            float max_abs = 0.0f, amax = 0.0f;
+            for (int i = 0; i < 32; ++i) {
+                const float v = sc * e4m3[codes[i]];
+                x[i] = v;
+                const float av = std::fabs(v);
+                if (av > max_abs) {
+                    max_abs = av;
+                    amax = v;
+                }
+            }
+            if (max_abs == 0.0f) {
+                const uint16_t z = 0;
+                std::memcpy(dst, &z, 2);
+                std::memset(dst + 2, 0x88, 16);
+                continue;
+            }
+            // Initial scale puts largest-magnitude outlier on -127 (sign of d flips codebook to match outlier sign).
+            float d = amax / -127.0f;
+            uint8_t q[32];
+            for (int pass = 0; pass < 2; ++pass) {
+                const float id = d != 0.0f ? 1.0f / d : 0.0f;
+                float sum_xq = 0.0f, sum_qq = 0.0f;
+                for (int i = 0; i < 32; ++i) {
+                    const uint8_t idx = nearest_iq4_nl(x[i] * id);
+                    q[i] = idx;
+                    const float c = (float) kIq4NlVals[idx];
+                    sum_xq += x[i] * c;
+                    sum_qq += c * c;
+                }
+                if (sum_qq > 0.0f) d = sum_xq / sum_qq;
+            }
+            const uint16_t hd = basalt::kernels::f16_from_f32(d);
+            const float d_q = basalt::kernels::f32_from_f16(hd);
+            const float id = d_q != 0.0f ? 1.0f / d_q : 0.0f;
+            for (int i = 0; i < 32; ++i) q[i] = nearest_iq4_nl(x[i] * id);
+            std::memcpy(dst, &hd, 2);
+            for (int j = 0; j < 16; ++j) dst[2 + j] = (uint8_t) (q[j] | (q[j + 16] << 4));
+        }
     }
 }
 
@@ -569,7 +678,9 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
     size_t early_ram = 0;        // the tasks of those RAM reads, the first of host_reads
     for (size_t i = 0; i < items.size(); ++i) {
         // a converted range is read in smaller pieces: its staging holds the raw bytes and what they become
-        const uint64_t step = items[i].conv == Conv::Copy ? kChunk : kChunk / 4;
+        const uint64_t unit = conv_unit(items[i].conv);
+        const uint64_t raw_step = items[i].conv == Conv::Copy ? kChunk : kChunk / 4;
+        const uint64_t step = unit > 1 ? std::max<uint64_t>(unit, raw_step / unit * unit) : raw_step;
         const bool from_file = items[i].from == nullptr;
         if (from_file && items[i].dev != nullptr) device_bytes += items[i].bytes;
         std::vector<Task>& tasks = !from_file ? rounds[1] : items[i].dev != nullptr ? rounds[0] : host_reads;

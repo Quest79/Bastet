@@ -28,10 +28,11 @@ constexpr int kMaxDrafts = 3;
 // are given rows kDraftCtxMin at a time
 constexpr int64_t kDraftCtxRows = 512, kDraftCtxPromptRows = 384, kDraftCtxMin = 4;
 
-/// An MXFP8 matrix (type 46) [rows][K] on the card.
+/// An MXFP8 (type 46) or on-load IQ4_NL (type 20) matrix [rows][K] on the card.
 struct Mx8 {
     const uint8_t* w = nullptr;
     int64_t rows = 0, K = 0;
+    bool iq4_nl = false;
 };
 /// A BF16 matrix [rows][K] on the card.
 struct Bf16 {
@@ -147,11 +148,13 @@ public:
     /// Device bytes KV growth leaves free for a prompt chunk: a full-width chunk's buffers and the staging of the experts
     /// off the card, less what the open prompt path already holds; 0 when the card holds only copies, which a prompt
     /// borrows instead.
+    bool dense_iq4() const { return dense_iq4_; }
     uint64_t prompt_room() const;
 
 private:
     float* small(const std::string& name, uint64_t floats, core::LoadPlan& reads, int file, std::string& err);
-    bool mx8(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mx8& m, std::string& err);
+    bool mx8(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mx8& m, std::string& err,
+             bool allow_iq4 = true);
     bool bf16(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Bf16& m, std::string& err);
     bool ports(const std::string& b, const char* port, core::LoadPlan& reads, int file, Ports& p, std::string& err);
     bool sdsa(const std::string& b, core::LoadPlan& reads, int file, SdsaWeights& w, std::string& err);
@@ -166,6 +169,7 @@ private:
     std::vector<BlockWeights> blocks_;
     MtpWeights mtp_w_;
     bool mtp_ = false;
+    bool dense_iq4_ = false;
     int drafts_ = 0;
     std::vector<void*> dev_;
     uint16_t* embd_host_ = nullptr;
@@ -202,6 +206,8 @@ private:
 
 /// --draft-vocab FILE (empty: the shipped list; `none`: the whole head), set while the flags are read.
 std::string& draft_vocab_file();
+/// --dense-quant iq4_nl (on-load MXFP8 -> IQ4_NL for dense GPU weights), set while the flags are read.
+bool& dense_iq4_flag();
 /// A session over `model`; null with `err` set.
 std::unique_ptr<model::ModelSession> make_session(Mistral5Model& model, std::string& err);
 /// The device bytes of a position's cells (every cache's, side by side) and of a slot's own state and graphs.

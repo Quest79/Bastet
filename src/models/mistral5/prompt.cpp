@@ -214,6 +214,10 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     if (began_ && !end(st, err)) return false;
     rows_ = want;
     const Geometry& g = m_.geo();
+    if (m_.dense_iq4()) {
+        windows = true;
+        return true;
+    }
     core::ExpertTier* tier = m_.tier();
     for (int l = 0; l < g.n_moe; ++l) {
         if (tier->has_per_expert_layer(l)) {
