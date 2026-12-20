@@ -89,6 +89,8 @@ bool host_pin_budget(uint64_t& limit, std::string& why);
 /// DXGI non-local pin budget for host VMM allocations (`cuMemCreate(HOST)`), capped at WDDM's
 /// 50% physical-RAM shared-memory commit ceiling.  `all_devices` queries the shared multi-adapter allowance.
 bool host_vmm_pin_budget(uint64_t& limit, std::string& why, bool all_devices = false);
+/// Maximum host VMM bytes `RamAllocation::allocate` will actually pin given `host_vmm_pin_budget`'s `budget`.
+uint64_t host_vmm_pin_cap(uint64_t budget, bool shared = false);
 /// Extra peer headroom for shared host VMM when each peer byte replaces one byte of a RAM tier of `bytes`.
 /// The peer takes whole multiples of `unit`. Zero when the reserve suffices or the budget is unknown.
 uint64_t host_vmm_peer_reserve(int device, uint64_t reserve, uint64_t bytes, uint64_t unit);
@@ -127,12 +129,17 @@ inline uint64_t top_up_reserve(uint64_t reserve) {
 }
 
 /// The bytes a RAM tier or copy of experts may take with `avail` bytes available: everything above `reserve`, less the
-/// driver's tracking of its pages when it is `pinned`.  Every model sizes its tier with this, after it has allocated
-/// (or held the RAM of) the host buffers it takes later, and with the file cache's keep (file_cache_keep) in `reserve`
-/// when some experts stay in the file.
-inline uint64_t ram_tier_room(uint64_t avail, uint64_t reserve, bool pinned) {
+/// driver's tracking of its pages when it is `pinned`.  When `pin_limit` bounds the bytes the driver will actually pin
+/// (Windows WDDM), tracking is charged only on the pinned prefix up to `pin_limit`.  Every model sizes its tier with
+/// this, after it has allocated (or held the RAM of) the host buffers it takes later, and with the file cache's keep
+/// (file_cache_keep) in `reserve` when some experts stay in the file.
+inline uint64_t ram_tier_room(uint64_t avail, uint64_t reserve, bool pinned, uint64_t pin_limit = UINT64_MAX) {
     const uint64_t above = avail > reserve ? avail - reserve : 0;
-    return pinned ? above - (above + 36) / 37 : above;
+    if (!pinned || pin_limit == 0) return above;
+    const uint64_t full = above - (above + 36) / 37;
+    if (full <= pin_limit) return full;
+    const uint64_t track = pin_tracking_bytes(pin_limit);
+    return above > track ? above - track : 0;
 }
 
 /// The bytes of experts a tier or copy of experts may pack into `room_bytes` when `spare_bytes` of free places, none
@@ -176,13 +183,14 @@ inline uint64_t file_cache_floor(uint64_t file_bytes, uint64_t want_bytes, const
 /// the iteration starts from all of them in the file and only goes down: the floor it ends on never undercounts.
 /// The keep is at most what the tier is short of: every byte of it moves an expert into the file, so a larger keep
 /// would leave more experts in the file to make room for the cache than RAM lacks, and fill that cache with them.
-inline uint64_t file_cache_keep(uint64_t avail, uint64_t reserve, bool pinned, uint64_t want_bytes, const FileCache& c) {
-    const uint64_t bare = ram_tier_room(avail, reserve, pinned);
+inline uint64_t file_cache_keep(uint64_t avail, uint64_t reserve, bool pinned, uint64_t want_bytes, const FileCache& c,
+                                uint64_t pin_limit = UINT64_MAX) {
+    const uint64_t bare = ram_tier_room(avail, reserve, pinned, pin_limit);
     if (want_bytes <= bare) return 0;
     uint64_t file = want_bytes, keep = 0;
     for (int i = 0; i < 16; ++i) {
         keep = file_cache_floor(file, want_bytes, c);
-        const uint64_t room = ram_tier_room(avail, reserve + keep, pinned);
+        const uint64_t room = ram_tier_room(avail, reserve + keep, pinned, pin_limit);
         file = want_bytes - (room < want_bytes ? room : want_bytes);
     }
     const uint64_t short_bytes = want_bytes - bare;

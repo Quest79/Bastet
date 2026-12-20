@@ -233,6 +233,18 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     // the image encoder's cuBLAS handle takes host memory when created, so it is taken before the reading
     if (s_.host.open && !s_.host.open(err)) return false;
     host_bytes_ = s_.host.bytes ? s_.host.bytes() : 0;
+    // On WDDM (kBoundHostRegistration), host VMM only pins up to host_vmm_pin_budget; charging per-page driver tracking
+    // on the unpinned tail above that cap needlessly leaves ~300+ MiB of RAM experts in the file.
+    uint64_t pin_limit = UINT64_MAX;
+    if constexpr (platform::kBoundHostRegistration) {
+        uint64_t budget = 0;
+        std::string pwhy;
+        if (core::host_vmm_pin_budget(budget, pwhy, !peers_.empty())) {
+            pin_limit = core::host_vmm_pin_cap(budget, !peers_.empty());
+            basalt::log::info(s_.area.c_str(), "RAM tier pin-tracking cap: %.2f GiB (raw %.2f GiB; %s)",
+                              (double) pin_limit / 1073741824.0, (double) budget / 1073741824.0, pwhy.c_str());
+        }
+    }
     uint64_t avail = available();
     if (unified && s_.host.open && core::device_memory(-1, free_b, total_b, why)) {
         main_homes = std::min(main_homes, main_homes_in(free_b));
@@ -312,7 +324,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         return (uint64_t) lo;
     };
     auto places_in = [&](uint64_t bytes, int dev_homes, uint64_t cold_ram_total) {
-        const uint64_t room = core::ram_tier_room(bytes, tier_reserve, true);
+        const uint64_t room = core::ram_tier_room(bytes, tier_reserve, true, pin_limit);
         if (any_per_expert && room >= compact_ram_total) return (uint64_t) n_expert_;
         if (any_per_expert && dev_homes > 0 && room >= cold_ram_total)
             return (uint64_t) (n_expert_ - dev_homes);
@@ -345,7 +357,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     // In --gpu-mode split each card's tier holds only n_layers_ of s_.profile_layers MoE layers, so one_each_ram is
     // that slice's size; share the machine's whole expert RAM room proportionally across the slices so split tiers do
     // not each claim the whole host RAM and falsely switch from VRAM homes to copies-only.
-    const uint64_t whole_room = core::ram_tier_room(total > host_bytes_ ? total - host_bytes_ : 0, tier_reserve, true);
+    const uint64_t whole_room = core::ram_tier_room(total > host_bytes_ ? total - host_bytes_ : 0, tier_reserve, true, pin_limit);
     const uint64_t slice_room = core::policy::split_ram_share(whole_room, n_layers_, s_.profile_layers);
     const int eff_main = std::min(main_homes, std::max(0, n_expert_ - std::min(peer_slots, n_expert_)));
     const uint64_t cap_places =
@@ -377,7 +389,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
                 ? cold_ram_bytes(homes_.main + homes_.peer)
                 : (uint64_t) (homes_.ram + homes_.file + 1) * one_each_ram;
             const uint64_t keep = core::pinned_cache_keep(
-                core::file_cache_keep(ram_avail, ram_reserve, true, off_bytes, cache),
+                core::file_cache_keep(ram_avail, ram_reserve, true, off_bytes, cache, pin_limit),
                 hm.available - hm.pinnable);
             // On unified memory, what the homes leave free is already free in the same pool for prompts/page cache; only
             // keep any file-cache requirement beyond it.
@@ -478,7 +490,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
             cur_ram == 0 ||
             (s_.diag_tier_ram >= 0
                  ? cur_ram <= s_.diag_tier_ram
-                 : core::ram_tier_room(avail, tier_reserve, true) >= new_cold &&
+                 : core::ram_tier_room(avail, tier_reserve, true, pin_limit) >= new_cold &&
                        (s_.resident_budget == 0 || s_.resident_budget >= new_cold));
         if (ram_fits && cur_peer > 0) {
             peer_compact_ = true;
@@ -818,9 +830,19 @@ void ExpertTier::fill_share_rates() {
 }
 
 program::ExpertSpill ExpertTier::spill() const {
-    uint64_t one_each = 0;
-    for (const ExpertTierSpec::Layer& e : s_.layers) one_each += e.blob_bytes;
-    return {(int64_t) n_layers_ * homes_.file, (int64_t) n_layers_ * n_expert_, one_each * (uint64_t) homes_.file};
+    int64_t file_n = 0, total_n = 0;
+    uint64_t file_b = 0;
+    const int keep_l = homes_.main + homes_.peer + homes_.ram;
+    for (int l = 0; l < n_layers_; ++l) {
+        int alive_l = 0;
+        for (int e = 0; e < n_expert_; ++e)
+            if (!is_pruned(l, e)) ++alive_l;
+        const int fl = alive_l > keep_l ? alive_l - keep_l : 0;
+        file_n += fl;
+        total_n += alive_l;
+        file_b += s_.layers[(size_t) l].blob_bytes * (uint64_t) fl;
+    }
+    return {file_n, total_n, file_b};
 }
 
 bool ExpertTier::has_per_expert(int layer) const {

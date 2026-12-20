@@ -331,17 +331,19 @@ bool pin_reaches_cma(uint64_t bytes) {
     return pin_reaches_cma(bytes, m);
 }
 
-namespace {
-constexpr uint64_t kNvmlHeadroom = 512ull << 20;
-constexpr uint64_t kNvmlPinRatio = 24;
-
-uint64_t host_vmm_cap(uint64_t budget, bool shared) {
+uint64_t host_vmm_pin_cap(uint64_t budget, bool shared) {
     const uint64_t total_ram = platform::total_physical_memory();
     const uint64_t safety =
         shared ? (total_ram > 0 ? std::clamp<uint64_t>(total_ram / 12, 2ull << 30, 16ull << 30) : (4ull << 30))
                : (3072ull << 20);
     return budget > safety ? budget - safety : 0;
 }
+
+namespace {
+constexpr uint64_t kNvmlHeadroom = 512ull << 20;
+constexpr uint64_t kNvmlPinRatio = 24;
+
+uint64_t host_vmm_cap(uint64_t budget, bool shared) { return host_vmm_pin_cap(budget, shared); }
 
 struct HostVmmTrack {
     uint64_t pinned = 0;
