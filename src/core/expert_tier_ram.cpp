@@ -52,14 +52,19 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
                                   peers_[c]->device(), se.c_str());
         }
     }
+    std::vector<std::vector<int>> layer_held((size_t) n_layers_);
     for (int l = 0; l < n_layers_; ++l) {
-        std::vector<int> held;
+        std::vector<int>& held = layer_held[(size_t) l];
         int n_main = 0, n_peer = 0;
         for (int r = 0; r < n_expert_; ++r) {
             const int e = ranked(l, r);
             const size_t idx = (size_t) l * n_expert_ + e;
             switch (core::policy::place_of_rank(homes_, homes_.main > 0 ? 0 : (int) base_n(l), r)) {
                 case core::policy::Place::Main: {
+                    if (!gpu_type_ok(l, e)) {
+                        held.push_back(e);
+                        break;
+                    }
                     int32_t slot = -1;
                     if (base_cap_.empty()) {
                         slot = (int32_t) (base_lo_[(size_t) l] + n_main++);
@@ -106,8 +111,14 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     ram_compact_.assign((size_t) n_layers_, 0);
     ram_compact_span_.assign((size_t) n_layers_, 0);
     ram_compact_off_.assign((size_t) n_layers_ * n_expert_, 0);
+    ram_slot_off_.assign((size_t) n_layers_, {});
+    ram_slot_cap_.assign((size_t) n_layers_, {});
+    ram_layer_span_.assign((size_t) n_layers_, 0);
     if (cover_ > 0) {
+        const int min_file_big = std::max(s_.top_k, 1);
         for (int l = 0; l < n_layers_; ++l) {
+            const uint64_t max_b = s_.layers[(size_t) l].blob_bytes;
+            const uint64_t cold_b = cold_blob_cap(l);
             // When all RAM-homed experts of a v8 layer stay pinned in RAM with zero file spill,
             // pack them contiguously at their exact sizes (0 spare needed, saving ~35-45% RAM).
             // With homes_.main > 0, spare_[l] = -1 keeps GPU homes pinned while ext_ copies remain dynamic LRU.
@@ -123,30 +134,69 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
                     }
                 }
                 ram_compact_span_[(size_t) l] = off;
+                ram_layer_span_[(size_t) l] = off;
+            } else if (cold_b > 0) {
+                // Two-class (big + cold) RAM slots when experts spill to the file: hot/big experts and the swap spare
+                // get full `max_b` slots while cold experts get compact `cold_b` slots (~38% RAM saved -> +60% more RAM experts).
+                const std::vector<int>& held = layer_held[(size_t) l];
+                const int n_slots = std::max(cover_, (int) held.size());
+                std::vector<int> big_held, cold_held;
+                for (int e : held) {
+                    if (blob_bytes_at(l, e) > cold_b) big_held.push_back(e);
+                    else cold_held.push_back(e);
+                }
+                int n_big_file = 0;
+                for (int e = 0; e < n_expert_; ++e) {
+                    const size_t idx = (size_t) l * n_expert_ + (size_t) e;
+                    const bool on_dev = res_[idx] >= 0 || (!device_home.empty() && device_home[idx] >= 0);
+                    if (!on_dev && ram_idx_[idx] < 0 && blob_bytes_at(l, e) > cold_b) ++n_big_file;
+                }
+                const int n_big_held = (int) big_held.size();
+                const int n_big = std::min(n_slots, std::max(n_big_held, n_big_file > 0 ? std::min(n_big_held + n_big_file, min_file_big) : 0));
+                spare_[(size_t) l] = n_slots;
+                auto& offs = ram_slot_off_[(size_t) l];
+                auto& caps = ram_slot_cap_[(size_t) l];
+                offs.resize((size_t) n_slots + 1);
+                caps.resize((size_t) n_slots + 1);
+                uint64_t off = 0;
+                for (int s = 0; s < n_slots; ++s) {
+                    const uint64_t cap = (s < n_big) ? max_b : cold_b;
+                    offs[(size_t) s] = off;
+                    caps[(size_t) s] = cap;
+                    off += cap;
+                }
+                offs[(size_t) n_slots] = off;
+                caps[(size_t) n_slots] = max_b;
+                off += max_b;
+                ram_layer_span_[(size_t) l] = off;
+                // Reassign ram_idx_ so every big expert lands in [0, n_big) and cold experts fill [n_big, n_slots) first.
+                int big_s = 0, cold_s = n_big;
+                for (int e : big_held) ram_idx_[(size_t) l * n_expert_ + e] = big_s++;
+                for (int e : cold_held) {
+                    if (cold_s < n_slots) ram_idx_[(size_t) l * n_expert_ + e] = cold_s++;
+                    else ram_idx_[(size_t) l * n_expert_ + e] = big_s++;
+                }
             } else {
-                spare_[(size_t) l] = cover_;   // one more RAM place per layer takes the experts on the move
+                const int n_slots = std::max(cover_, (int) layer_held[(size_t) l].size());
+                spare_[(size_t) l] = n_slots;   // one more RAM place per layer takes the experts on the move
+                ram_layer_span_[(size_t) l] = max_b * (uint64_t) (n_slots + 1);
             }
         }
     }
     ram_t0_ = std::chrono::steady_clock::now();
     ram_queued_ = true;
-    // the layout: one span per layer, each with its swap spare (or exact compact bytes when ram_compact_[l])
+    // the layout: one span per layer, each with its swap spare (or exact compact / two-class bytes)
     ram_allocations_.resize((size_t) n_layers_);
     uint64_t ram_total = 0;
     for (int l = 0; l < n_layers_; ++l) {
         if (cover_ <= 0) continue;
-        const uint64_t span = ram_compact_[(size_t) l]
-                                  ? ram_compact_span_[(size_t) l]
-                                  : s_.layers[(size_t) l].blob_bytes * (uint64_t) (cover_ + 1);
-        ram_total += core::ram_padded(span);
+        ram_total += core::ram_padded(ram_layer_span_[(size_t) l]);
     }
     const bool huge = !core::pin_reaches_cma(ram_total);   // (see pin_reaches_cma)
     const bool all_devices = !peers_.empty();
     for (int l = 0; l < n_layers_; ++l) {
-        const ExpertTierSpec::Layer& el = s_.layers[(size_t) l];
         if (cover_ <= 0) continue;
-        const uint64_t span = ram_compact_[(size_t) l] ? ram_compact_span_[(size_t) l] : el.blob_bytes * (uint64_t) (cover_ + 1);
-        if (!ram_allocations_[(size_t) l].allocate(span, true, huge, all_devices)) {
+        if (!ram_allocations_[(size_t) l].allocate(ram_layer_span_[(size_t) l], true, huge, all_devices)) {
             err = s_.name + ": cannot allocate the RAM expert tier";
             return false;
         }
@@ -372,9 +422,11 @@ bool ExpertTier::land_ram(std::string& err) {
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - ram_t0_).count();
     uint64_t loaded_bytes = 0;
     for (int l = 0; l < n_layers_; ++l)
-        loaded_bytes += (!ram_compact_.empty() && ram_compact_[(size_t) l])
-                            ? ram_compact_span_[(size_t) l]
-                            : s_.layers[(size_t) l].blob_bytes * (uint64_t) cover_;
+        loaded_bytes += (!ram_layer_span_.empty() && ram_layer_span_[(size_t) l] > 0)
+                            ? ram_layer_span_[(size_t) l]
+                            : (!ram_compact_.empty() && ram_compact_[(size_t) l])
+                                  ? ram_compact_span_[(size_t) l]
+                                  : s_.layers[(size_t) l].blob_bytes * (uint64_t) cover_;
     basalt::log::info(s_.area.c_str(), "RAM expert tier %.1f GiB (%d of %d experts per layer) loaded in %.1f s",
                  (double) loaded_bytes / 1073741824.0, cover_, n_expert_, s);
     return true;
@@ -587,7 +639,7 @@ void ExpertTier::seed_copies_enqueue(int64_t n_each, bool base_shares) {
         const int64_t n = base_shares ? base_n(l) : n_each;
         for (int64_t r = 0, placed = 0; r < n_expert_ && placed < n; ++r) {
             const int e = ranked(l, (int) r);
-            if (!pinned(l, e) || res_[(size_t) l * n_expert_ + e] >= 0) continue;
+            if (!pinned(l, e) || res_[(size_t) l * n_expert_ + e] >= 0 || !gpu_type_ok(l, e)) continue;
             if (!bulk_place(l, e)) {
                 if (sized) continue;
                 break;

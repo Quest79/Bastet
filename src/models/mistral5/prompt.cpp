@@ -215,6 +215,12 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     rows_ = want;
     const Geometry& g = m_.geo();
     core::ExpertTier* tier = m_.tier();
+    for (int l = 0; l < g.n_moe; ++l) {
+        if (tier->has_per_expert_layer(l)) {
+            windows = true;
+            return true;
+        }
+    }
     const int NE = g.n_expert, NL = g.n_moe;
     const uint64_t slot = m_.stage_slot();
     if (cudaStreamSynchronize(st) != cudaSuccess || !m_.experts()->prompt_begin(st, err) || cudaStreamSynchronize(st) != cudaSuccess) {

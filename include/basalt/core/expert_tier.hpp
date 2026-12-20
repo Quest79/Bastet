@@ -146,6 +146,9 @@ struct ExpertTierSpec {
     /// table of the experts the GPUs hold that the model's decode windows route with (ExpertTier::publish_held).
     int route_tail_skip = 0;
     float route_prior = 0.0f;
+    /// When >= 0 on a v8 mixed-type pack, only experts whose gu_type and d_type both equal this type may reside in or
+    /// be promoted to GPU VRAM (e.g. 39 = MXFP4 for mistral5); other experts stay in RAM/file for CPU execution.
+    int gpu_only_type = -1;
 };
 
 // The word a model's weighted sum waits for on its own stream: armed with the value the sum was queued behind, the
@@ -394,6 +397,16 @@ public:
     /// split's two cards run one CPU worker budget).
     const std::shared_ptr<kernels::cpu::ExpertPool>& pool_shared() const { return pool_; }
     const kernels::cpu::NativeFmt& fmt(int layer) const { return fmt_[(size_t) layer]; }
+    bool has_per_expert_layer(int layer) const { return has_per_expert(layer); }
+    const kernels::cpu::NativeFmt& fmt_at(int layer, int e) const {
+        return !fmt_at_.empty() && has_per_expert(layer) ? fmt_at_[(size_t) layer * (size_t) n_expert_ + (size_t) e]
+                                                         : fmt_[(size_t) layer];
+    }
+    bool gpu_type_ok(int layer, int e) const {
+        if (s_.gpu_only_type < 0 || !has_per_expert(layer) || fmt_at_.empty()) return true;
+        const kernels::cpu::NativeFmt& f = fmt_at_[(size_t) layer * (size_t) n_expert_ + (size_t) e];
+        return f.gu_type == s_.gpu_only_type && f.d_type == s_.gpu_only_type;
+    }
 
     /// The VRAM slots open now, every layer's.
     int64_t slots() const { return live_base() + (int64_t) n_layers_ * ext_per_layer_; }
@@ -514,8 +527,13 @@ private:
     uint64_t blob_bytes_at(int layer, int e) const;
     uint64_t blob_rel_off_at(int layer, int e) const;
     uint64_t blob_off_at(int layer, int e) const;
-    /// Pointer to expert `e`'s pinned RAM bytes in `layer` (compact offset or slot-strided place).
+    /// Pointer to expert `e`'s pinned RAM bytes in `layer` (compact offset, tiered slot offset, or uniform stride).
     uint8_t* ram_ptr(int layer, int e) const;
+    /// Pointer and byte capacity of RAM slot `place` in `layer`.
+    uint8_t* ram_place_ptr(int layer, int32_t place) const;
+    uint64_t ram_place_cap(int layer, int32_t place) const;
+    /// Largest per-expert blob size strictly smaller than `s_.layers[layer].blob_bytes` (0 if uniform).
+    uint64_t cold_blob_cap(int layer) const;
     /// v8: the CPU share of a per-expert layer, in jobs grouped by their format (the uniform path above stays untouched).
     /// `start` null: one entry per expert, token 0, output row i; else entries [start[i], start[i + 1)).
     void cpu_start_grouped(int layer, const float* x, const Lookup& lk, const int* start, const int* tok, const int* row,
@@ -657,6 +675,9 @@ private:
     std::vector<uint8_t> ram_compact_;      ///< [layer] 1 when v8 compact packing is active for this layer (homes_.file == 0)
     std::vector<uint64_t> ram_compact_span_;///< [layer] exact byte span of compact-packed RAM experts in this layer
     std::vector<uint64_t> ram_compact_off_; ///< [layer * n_expert + e] byte offset in ram_[layer] when ram_compact_[layer]
+    std::vector<std::vector<uint64_t>> ram_slot_off_; ///< [layer][place] byte offset when two-class RAM slots are active
+    std::vector<std::vector<uint64_t>> ram_slot_cap_; ///< [layer][place] byte capacity when two-class RAM slots are active
+    std::vector<uint64_t> ram_layer_span_;  ///< [layer] exact allocated byte span of ram_[layer]
     core::policy::Homes homes_;
     std::vector<int32_t> rank_;             ///< [layer * n_expert + rank] expert; empty: the file's order
     int cover_ = 0;                         ///< experts per layer in the RAM tier

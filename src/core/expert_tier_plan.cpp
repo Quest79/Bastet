@@ -698,8 +698,8 @@ void ExpertTier::grow() {
 
 bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading, std::string& err) {
     if (!await_reads(err)) return false;
-    const ExpertTierSpec::Layer& el = s_.layers[(size_t) layer];
     const size_t base = (size_t) layer * n_expert_;
+    const bool tiered_ram = !ram_slot_cap_.empty() && !ram_slot_cap_[(size_t) layer].empty();
     blobs_.clear();
     for (int i = 0; i < k; ++i) {
         reading[i] = false;
@@ -708,12 +708,32 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
             for (int j = 0; j < i; ++j) reading[i] = reading[i] || (reading[j] && ids[j] == e);
             continue;
         }
-        const int v = core::policy::pick_victim(&ram_idx_[base], &stamp_[base], n_expert_, ids, k);
-        if (v < 0) continue;   // every place holds one of `ids`: the CPU reads this one from the mapped file
+        int v = -1;
+        if (!tiered_ram) {
+            v = core::policy::pick_victim(&ram_idx_[base], &stamp_[base], n_expert_, ids, k);
+        } else {
+            const uint64_t need = blob_bytes_at(layer, e);
+            uint64_t v_cap = ~0ull;
+            const auto& caps = ram_slot_cap_[(size_t) layer];
+            for (int cand = 0; cand < n_expert_; ++cand) {
+                const int32_t place = ram_idx_[base + cand];
+                if (place < 0) continue;
+                const uint64_t cap = caps[(size_t) place];
+                if (cap < need) continue;
+                bool skip = false;
+                for (int j = 0; j < k; ++j) skip = skip || ids[j] == cand;
+                if (skip) continue;
+                // Prefer tightest capacity class first (cold misses evict cold slots, protecting big MXFP4 RAM slots).
+                if (v < 0 || cap < v_cap || (cap == v_cap && stamp_[base + cand] < stamp_[base + v])) {
+                    v = cand;
+                    v_cap = cap;
+                }
+            }
+        }
+        if (v < 0) continue;   // every fitting place holds one of `ids`: the CPU reads this one from the mapped file
         ram_idx_[base + e] = ram_idx_[base + v];
         ram_idx_[base + v] = -1;
-        blobs_.push_back({blob_off_at(layer, e), blob_bytes_at(layer, e),
-                          ram_[(size_t) layer] + (size_t) ram_idx_[base + e] * el.blob_bytes});
+        blobs_.push_back({blob_off_at(layer, e), blob_bytes_at(layer, e), ram_place_ptr(layer, ram_idx_[base + e])});
         reading[i] = true;
     }
     if (blobs_.empty()) return true;

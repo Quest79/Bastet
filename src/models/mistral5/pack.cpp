@@ -147,17 +147,44 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     const int n_layers = g.n_moe + (g.mtp_layers > 0 ? 1 : 0);
     p.experts.assign((size_t) n_layers, ExpertLayer{});
     std::vector<bool> seen((size_t) n_layers, false);
+    int layout_ver = 6;
+    struct ELine {
+        int l = 0, e = 0, gt = 0, dt = 0, ut = 0;
+        uint64_t blob = 0;
+    };
+    std::vector<ELine> elines;
     while (std::getline(in, line)) {
-        if (line.empty() || line[0] == '#') continue;
+        if (line.empty()) continue;
+        if (line[0] == '#') {
+            static const char kHdr[] = "# experts v";
+            if (line.compare(0, sizeof kHdr - 1, kHdr) == 0)
+                layout_ver = std::atoi(line.c_str() + sizeof kHdr - 1);
+            continue;
+        }
         std::istringstream ls(line);
-        long long l, gu, dt;
+        if (layout_ver >= 8 && line.size() > 1 && line[0] == 'e' && (line[1] == ' ' || line[1] == '\t')) {
+            char tag = 0;
+            long long l = -1, e = -1, gt = -1, dt = -1, ut = -1;
+            unsigned long long blob = 0;
+            if (!(ls >> tag >> l >> e >> gt >> dt >> ut >> blob) || tag != 'e' || l < 0 || l >= n_layers || e < 0 ||
+                e >= g.n_expert || blob == 0) {
+                err = "experts.layout: bad v8 expert line '" + line + "'";
+                return false;
+            }
+            elines.push_back({(int) l, (int) e, (int) gt, (int) dt, (int) ut, (uint64_t) blob});
+            continue;
+        }
+        long long l, gu, dt, ut = kTypeMxfp4;
         unsigned long long off, by;
-        if (!(ls >> l >> gu >> dt >> off >> by) || l < 0 || l >= n_layers || seen[(size_t) l] || gu != kTypeMxfp4 ||
-            dt != kTypeMxfp4) {
+        if (!(ls >> l >> gu >> dt >> off >> by) || (layout_ver >= 7 && !(ls >> ut)) || l < 0 || l >= n_layers ||
+            seen[(size_t) l] || gu != kTypeMxfp4 || dt != kTypeMxfp4 || ut != kTypeMxfp4) {
             err = "experts.layout: bad line '" + line + "'";
             return false;
         }
-        p.experts[(size_t) l] = {(int) gu, (int) dt, off, by};
+        p.experts[(size_t) l].gu_type = (int) gu;
+        p.experts[(size_t) l].d_type = (int) dt;
+        p.experts[(size_t) l].offset = (uint64_t) off;
+        p.experts[(size_t) l].blob_bytes = (uint64_t) by;
         seen[(size_t) l] = true;
     }
     for (int l = 0; l < n_layers; ++l)
@@ -165,6 +192,39 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             err = "experts.layout lists no experts for layer " + std::to_string(l);
             return false;
         }
+    if (!elines.empty()) {
+        std::vector<std::vector<uint8_t>> has_e((size_t) n_layers);
+        for (const ELine& x : elines) {
+            ExpertLayer& el = p.experts[(size_t) x.l];
+            if (!el.has_per_expert()) {
+                el.expert_gu_type.assign((size_t) g.n_expert, el.gu_type);
+                el.expert_d_type.assign((size_t) g.n_expert, el.d_type);
+                el.expert_up_type.assign((size_t) g.n_expert, el.gu_type);
+                el.expert_bytes.assign((size_t) g.n_expert, el.blob_bytes);
+                el.expert_offset.assign((size_t) g.n_expert, 0);
+                has_e[(size_t) x.l].assign((size_t) g.n_expert, 0);
+            }
+            if (has_e[(size_t) x.l][(size_t) x.e]) {
+                err = "experts.layout: duplicate v8 expert " + std::to_string(x.e) + " in layer " + std::to_string(x.l);
+                return false;
+            }
+            has_e[(size_t) x.l][(size_t) x.e] = 1;
+            el.expert_gu_type[(size_t) x.e] = x.gt;
+            el.expert_d_type[(size_t) x.e] = x.dt;
+            el.expert_up_type[(size_t) x.e] = x.ut;
+            el.expert_bytes[(size_t) x.e] = x.blob;
+            if (x.blob > el.blob_bytes) el.blob_bytes = x.blob;
+        }
+        for (int l = 0; l < n_layers; ++l) {
+            ExpertLayer& el = p.experts[(size_t) l];
+            if (!el.has_per_expert()) continue;
+            uint64_t off = 0;
+            for (int e = 0; e < g.n_expert; ++e) {
+                el.expert_offset[(size_t) e] = off;
+                off += el.expert_bytes[(size_t) e];
+            }
+        }
+    }
     return true;
 }
 

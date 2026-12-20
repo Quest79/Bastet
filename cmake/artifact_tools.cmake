@@ -8,6 +8,10 @@ basalt_embed_manifest(basalt-gguf)
 add_executable(basalt-dequant src/artifact/dequant.cpp)
 target_link_libraries(basalt-dequant PRIVATE artifact)
 basalt_embed_manifest(basalt-dequant)
+
+add_executable(basalt-splice src/artifact/splice_experts.cpp)
+target_link_libraries(basalt-splice PRIVATE ggml_quants)
+basalt_embed_manifest(basalt-splice)
 # this file is nothing but the CLI entry point, and its inherited guard spells that as a "selftest"
 target_compile_definitions(basalt-dequant PRIVATE DEQUANT_SELFTEST)
 if(BUILD_TESTING)

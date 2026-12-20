@@ -374,9 +374,17 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         basalt::log::info("basalt mistral5", "draft head: a 2-bit copy of its %lld rows, %.0f MiB", (long long) dv,
                           (double) basalt::kernels::mx_screen_bytes((int) E, dv) / (1 << 20));
     }
-    for (const ExpertLayer& el : pack_.experts)
-        if (el.blob_bytes != (uint64_t) g.n_ff_exp * (g.n_latent / 32) * 17 + (uint64_t) g.n_latent * (g.n_ff_exp / 32) * 17)
+    const uint64_t mxfp4_blob = (uint64_t) g.n_ff_exp * (g.n_latent / 32) * 17 + (uint64_t) g.n_latent * (g.n_ff_exp / 32) * 17;
+    for (const ExpertLayer& el : pack_.experts) {
+        if (el.blob_bytes != mxfp4_blob)
             return fail("experts.layout: a blob is not an MXFP4 [up | down] expert of the geometry");
+        if (el.has_per_expert()) {
+            for (int e = 0; e < g.n_expert; ++e)
+                if (el.expert_gu_type[(size_t) e] == 39 && el.expert_d_type[(size_t) e] == 39 &&
+                    el.expert_bytes[(size_t) e] != mxfp4_blob)
+                    return fail("experts.layout: an MXFP4 expert blob has the wrong byte size");
+        }
+    }
 
     // [vision] the encoder's weights in page-locked RAM; an encode borrows its buffers from the expert tier's slots
     if (req.vision) {
@@ -447,6 +455,7 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
     s.top_k = g.n_used;
     s.n_embd = g.n_latent;
     s.n_ff = g.n_ff_exp;
+    bool any_v8 = false;
     for (const ExpertLayer& el : pack_.experts) {
         core::ExpertTierSpec::Layer lay;
         lay.gu_type = el.gu_type;
@@ -454,7 +463,19 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
         lay.offset = el.offset;
         lay.blob_bytes = el.blob_bytes;
         lay.relu2 = g.clamp;
-        s.layers.push_back(lay);
+        if (el.has_per_expert()) {
+            lay.expert_gu_type = el.expert_gu_type;
+            lay.expert_d_type = el.expert_d_type;
+            lay.expert_up_type = el.expert_up_type;
+            lay.expert_offset = el.expert_offset;
+            lay.expert_bytes = el.expert_bytes;
+            any_v8 = true;
+        }
+        s.layers.push_back(std::move(lay));
+    }
+    if (any_v8) {
+        s.gpu_only_type = 39;   // GPU kernels execute MXFP4 only; cold 2-bit experts stay in RAM for CPU
+        s.keep_homes = true;    // pin hot MXFP4 experts as VRAM homes so they aren't duplicated in RAM
     }
     s.path = req.paths.front();
     s.fd = fd_;
@@ -482,6 +503,8 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
     s.pool_affinity = req.pool_affinity;
     s.pool_affinity_given = req.pool_affinity_given;
     s.expert_profile = req.expert_profile;
+    s.route_tail_skip = req.route.tail_skip;
+    s.route_prior = req.route.prior;
     s.admit_uses = kAdmitUses;
     s.claims_per_row = kClaimsPerRow;
     s.victim_half_life = kVictimHalfLife;
@@ -504,13 +527,22 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
     tier_ = std::make_unique<core::ExpertTier>(std::move(s));
     core::ExpertTier::Reserve res;
     res.copies = need;
-    // Prompt buffers for at least an 8K-row chunk and staging for a layer's two-ahead copies of off-card experts.
-    const uint64_t prompt_room = PromptPath::reserve_bytes(g, ctx_);
-    res.homes = need + prompt_room;
-    res.per_off = 2 * slot;
-    // attach() still needs the full sum for plan_ext(). On reclaim the session is already
-    // backed, so a copies-only tier needs just the module allowance above its free floor.
-    res.beside_homes = res.homes - kModuleRoom;
+    if (any_v8) {
+        // v8 mixed-precision packs run decode-window prefill instead of PromptPath MXFP4 staging, so VRAM homes
+        // do not need to reserve PromptPath buffers or 2-layer off-card staging and avoid duplicating hot experts in RAM.
+        // Keep 1024 MiB extra headroom for WDDM host-VMM page tables, MTP modules, and KV-cell growth (homes cannot lend).
+        res.homes = need + (1024ull << 20);
+        res.per_off = 0;
+        res.beside_homes = res.homes > kModuleRoom ? res.homes - kModuleRoom : 0;
+    } else {
+        // Prompt buffers for at least an 8K-row chunk and staging for a layer's two-ahead copies of off-card experts.
+        const uint64_t prompt_room = PromptPath::reserve_bytes(g, ctx_);
+        res.homes = need + prompt_room;
+        res.per_off = 2 * slot;
+        // attach() still needs the full sum for plan_ext(). On reclaim the session is already
+        // backed, so a copies-only tier needs just the module allowance above its free floor.
+        res.beside_homes = res.homes - kModuleRoom;
+    }
     res.modules = kModuleRoom;
     if (!tier_->open(res, tier_rows_, reads, err)) return false;
     stage_experts_ = g.n_expert;
@@ -526,7 +558,9 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
     // the card holds no copy of now: copies beside the homes that a shrink drops free far more than their staging takes
     // (every layer against two).
     prompt_reserve_bytes_ = 0;
-    if (tier_->main_card_homes() > 0) {
+    bool any_v8 = false;
+    for (const ExpertLayer& el : pack_.experts) any_v8 = any_v8 || el.has_per_expert();
+    if (tier_->main_card_homes() > 0 && !any_v8) {
         int max_off = 0;
         const int layers = (int) pack_.experts.size();
         for (int l = 0; l < layers; ++l) {

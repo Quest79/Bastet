@@ -271,11 +271,47 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         }
         return sum;
     };
+    // Exact RAM bytes for `c` RAM slots + 1 big swap spare per layer using two-class (big + cold) RAM slots
+    // on v8 mixed-size layers when experts spill to the file.
+    auto tiered_ram_bytes = [&](int dev_homes, int c) -> uint64_t {
+        if (c <= 0) return 0;
+        uint64_t sum = 0;
+        const int min_file_big = std::max(s_.top_k, 1);
+        for (int l = 0; l < n_layers_; ++l) {
+            const uint64_t max_b = s_.layers[(size_t) l].blob_bytes;
+            const uint64_t cold_b = cold_blob_cap(l);
+            if (cold_b == 0) {
+                sum += (uint64_t) (c + 1) * max_b;
+                continue;
+            }
+            const int r_lo = std::min(n_expert_, std::max(0, dev_homes));
+            const int r_mid = std::min(n_expert_, r_lo + c);
+            int n_big_ram = 0, n_big_file = 0;
+            for (int r = r_lo; r < r_mid; ++r)
+                if (blob_bytes_at(l, ranked(l, r)) > cold_b) ++n_big_ram;
+            for (int r = r_mid; r < n_expert_; ++r)
+                if (blob_bytes_at(l, ranked(l, r)) > cold_b) ++n_big_file;
+            const int n_big = std::min(c, std::max(n_big_ram, n_big_file > 0 ? std::min(n_big_ram + n_big_file, min_file_big) : 0));
+            const int n_cold = c - n_big;
+            sum += (uint64_t) (n_big + 1) * max_b + (uint64_t) n_cold * cold_b;
+        }
+        return sum;
+    };
+    auto fit_tiered_ram_slots = [&](uint64_t room, int dev_homes) -> uint64_t {
+        int lo = 0, hi = n_expert_;
+        while (lo < hi) {
+            const int mid = lo + (hi - lo + 1) / 2;
+            if (tiered_ram_bytes(dev_homes, mid) <= room) lo = mid;
+            else hi = mid - 1;
+        }
+        return (uint64_t) lo;
+    };
     auto places_in = [&](uint64_t bytes, int dev_homes, uint64_t cold_ram_total) {
         const uint64_t room = core::ram_tier_room(bytes, tier_reserve, true);
         if (any_per_expert && room >= compact_ram_total) return (uint64_t) n_expert_;
         if (any_per_expert && dev_homes > 0 && room >= cold_ram_total)
             return (uint64_t) (n_expert_ - dev_homes);
+        if (any_per_expert) return fit_tiered_ram_slots(room, dev_homes);
         const uint64_t places = room / one_each_ram;
         return places > 0 ? places - 1 : 0;
     };
@@ -286,7 +322,8 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         const uint64_t ram_avail = ram_avail_for(avail, main_homes);
         int slots = (int) std::min<uint64_t>(places_in(ram_avail, dev_homes, cold_ram_total), (uint64_t) n_expert_);
         if (s_.resident_budget > 0) {
-            uint64_t b_slots = s_.resident_budget / one_each_ram;
+            uint64_t b_slots = any_per_expert ? fit_tiered_ram_slots(s_.resident_budget, dev_homes)
+                                              : s_.resident_budget / one_each_ram;
             if (any_per_expert && s_.resident_budget >= compact_ram_total) b_slots = (uint64_t) n_expert_;
             else if (any_per_expert && dev_homes > 0 && s_.resident_budget >= cold_ram_total)
                 b_slots = std::max(b_slots, (uint64_t) (n_expert_ - dev_homes));
@@ -327,12 +364,15 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         // and they read through the OS file cache, which keeps its floor beside the reserve (the ring holds a prompt's
         // reads, so only the layers count)
         core::FileCache cache;
-        for (const auto& e : s_.layers) cache.layer_bytes = std::max<uint64_t>(cache.layer_bytes, (uint64_t) n_expert_ * e.blob_bytes);
+        for (int l = 0; l < n_layers_; ++l)
+            cache.layer_bytes = std::max<uint64_t>(cache.layer_bytes, layer_bytes(l));
         if (!ram_given) {
             const uint64_t ram_avail = ram_avail_for(avail, main_homes);
+            const uint64_t off_bytes = any_per_expert
+                ? cold_ram_bytes(homes_.main + homes_.peer)
+                : (uint64_t) (homes_.ram + homes_.file + 1) * one_each_ram;
             const uint64_t keep = core::pinned_cache_keep(
-                core::file_cache_keep(ram_avail, ram_reserve, true,
-                                      (uint64_t) (homes_.ram + homes_.file + 1) * one_each_ram, cache),
+                core::file_cache_keep(ram_avail, ram_reserve, true, off_bytes, cache),
                 hm.available - hm.pinnable);
             // On unified memory, what the homes leave free is already free in the same pool for prompts/page cache; only
             // keep any file-cache requirement beyond it.
@@ -372,7 +412,8 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     const bool use_compact_est = any_per_expert && homes_.ram > 0 && homes_.file == 0;
     const uint64_t est_ram_bytes =
         use_compact_est ? ((homes_.main + homes_.peer) > 0 ? cold_ram_bytes(homes_.main + homes_.peer) : compact_ram_total)
-                        : (uint64_t) (homes_.ram + 1) * one_each_ram;
+        : (any_per_expert && homes_.ram > 0) ? tiered_ram_bytes(homes_.main + homes_.peer, homes_.ram)
+        : (uint64_t) (homes_.ram + 1) * one_each_ram;
     const uint64_t ram_floor = tier_reserve + (homes_.ram > 0 ? core::pin_tracking_bytes(est_ram_bytes) : 0);
     // What the tiers' plans add up to against the free RAM the machine showed: a split's tiers plan one after another
     // against the same RAM, and the load commits the sum, so a sum past the free RAM runs the guard down mid-load
@@ -571,9 +612,11 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     if (!s_.shared_pool) {
         uint64_t resident_bytes = 0;
         for (int l = 0; l < n_layers_; ++l)
-            resident_bytes += (!ram_compact_.empty() && ram_compact_[(size_t) l])
-                                  ? ram_compact_span_[(size_t) l]
-                                  : s_.layers[(size_t) l].blob_bytes * (uint64_t) cover_;
+            resident_bytes += (!ram_layer_span_.empty() && ram_layer_span_[(size_t) l] > 0)
+                                  ? ram_layer_span_[(size_t) l]
+                                  : (!ram_compact_.empty() && ram_compact_[(size_t) l])
+                                        ? ram_compact_span_[(size_t) l]
+                                        : s_.layers[(size_t) l].blob_bytes * (uint64_t) cover_;
         std::printf("auto flags: resident %.1f GB, pool-workers %d\n",
                     (double) resident_bytes / 1e9, pool_->workers());   // the server keeps the words after the name
         std::fflush(stdout);
@@ -815,11 +858,34 @@ uint64_t ExpertTier::blob_off_at(int layer, int e) const {
     return s_.range.offset + s_.layers[(size_t) layer].offset + blob_rel_off_at(layer, e);
 }
 
+uint64_t ExpertTier::cold_blob_cap(int layer) const {
+    if (!has_per_expert(layer)) return 0;
+    const uint64_t max_b = s_.layers[(size_t) layer].blob_bytes;
+    uint64_t cold = 0;
+    for (int e = 0; e < n_expert_; ++e) {
+        const uint64_t b = blob_bytes_at(layer, e);
+        if (b < max_b && b > cold) cold = b;
+    }
+    return cold;
+}
+
+uint8_t* ExpertTier::ram_place_ptr(int layer, int32_t place) const {
+    if (!ram_slot_off_.empty() && !ram_slot_off_[(size_t) layer].empty())
+        return ram_[(size_t) layer] + (size_t) ram_slot_off_[(size_t) layer][(size_t) place];
+    return ram_[(size_t) layer] + (size_t) place * (size_t) s_.layers[(size_t) layer].blob_bytes;
+}
+
+uint64_t ExpertTier::ram_place_cap(int layer, int32_t place) const {
+    if (!ram_slot_cap_.empty() && !ram_slot_cap_[(size_t) layer].empty())
+        return ram_slot_cap_[(size_t) layer][(size_t) place];
+    return s_.layers[(size_t) layer].blob_bytes;
+}
+
 uint8_t* ExpertTier::ram_ptr(int layer, int e) const {
     if (!ram_compact_.empty() && ram_compact_[(size_t) layer])
         return ram_[(size_t) layer] + (size_t) ram_compact_off_[(size_t) layer * n_expert_ + (size_t) e];
     const int32_t r = ram_idx_[(size_t) layer * n_expert_ + e];
-    return ram_[(size_t) layer] + (size_t) r * (size_t) s_.layers[(size_t) layer].blob_bytes;
+    return ram_place_ptr(layer, r);
 }
 
 }  // namespace basalt::core

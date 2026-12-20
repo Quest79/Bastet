@@ -70,6 +70,13 @@ struct TensorRef {
 struct ExpertLayer {
     int gu_type = 0, d_type = 0;
     uint64_t offset = 0, blob_bytes = 0;   ///< offset inside the experts section
+    // v8 optional per-expert mixed-precision metadata (empty for uniform v6 packs)
+    std::vector<int> expert_gu_type;
+    std::vector<int> expert_d_type;
+    std::vector<int> expert_up_type;
+    std::vector<uint64_t> expert_offset;   ///< offset relative to layer start
+    std::vector<uint64_t> expert_bytes;
+    bool has_per_expert() const { return !expert_bytes.empty(); }
 };
 
 struct Pack {

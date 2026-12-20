@@ -1,9 +1,11 @@
 // Mistral 5 adapter: registers the architecture, validates and describes the file from its `mistral5.*` metadata, and
 // loads the pack into a Mistral5Model.
 #include "basalt/artifact/gguf_reader.hpp"
+#include "basalt/core/model_file.hpp"
 #include "basalt/kernels/window_segs.hpp"
 #include "basalt/model/flag_table.hpp"
 #include "basalt/model/flags.hpp"
+#include "basalt/model/route_flags.hpp"
 #include "basalt/program/options.hpp"
 #include "models/mistral5/meta.hpp"
 #include "models/mistral5/model.hpp"
@@ -84,7 +86,15 @@ public:
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt mistral5")) return code;
         // the MTP block drafts its depth of tokens after the anchor unless --spec caps it
         if (!o.spec_given) o.spec = 4;
-        return std::nullopt;
+        int top_k = 0;
+        if (o.route.tail_skip != 0 || o.route.prior != 0.0f) {
+            core::ModelFile file;
+            std::string err;
+            const core::Json* geo = !o.model.empty() && file.open(o.model, err) && file.load_meta(err) ? file.meta().get("geometry") : nullptr;
+            const core::Json* used = geo ? geo->get("expert_used_count") : nullptr;
+            top_k = used ? (int) used->num() : 10;
+        }
+        return model::finish_route_flags(o, top_k, 0.05f, "basalt mistral5");
     }
     // </s> ends a reply, [INST] opens a user turn, runs of [IMG] hold a picture's rows.
     model::TokenNames token_names() const override { return {{"</s>"}, "[INST]", "[IMG]", "", "", ""}; }

@@ -8,6 +8,7 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/route_lossy.hpp"
 #include "basalt/kernels/router.hpp"
 #include "basalt/kernels/row_norm.hpp"
 #include "basalt/kernels/sampler.hpp"
@@ -275,7 +276,21 @@ void Session::moe_route(Work& w, const MoeWeights& mw, const float* x, int rows,
     const int E = g_.n_embd, LT = g_.n_latent, k = g_.n_used;
     bk::RouterArgs ra;
     ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale, ra.gate = bk::RouterGate::Sigmoid;
+    core::ExpertTier* tier = m_.tier();
+    const bool lossy = ring && tier && tier->route_lossy();
+    if (lossy) {
+        ra.held = tier->held_tabs(mw.layer);
+        ra.prior = tier->route_prior();
+    }
     bk::router_bf16(x, mw.router.w, mw.bias, rows, ra, w.rlog, w.ids, w.rw, stream_);
+    if (lossy && tier->route_tail_skip() > 0) {
+        const int max_rows = std::max(1, bk::kRouteTailSkipMax / k);
+        for (int g0 = 0; g0 < rows; g0 += max_rows) {
+            const int g_rows = std::min(max_rows, rows - g0);
+            bk::route_tail_skip(w.ids + (size_t) g0 * k, w.rw + (size_t) g0 * k, ra.held, g_rows * k, k,
+                                tier->route_tail_skip(), g_.n_expert, tier->route_counts(), stream_);
+        }
+    }
     bf16(mw.lat_down.w, LT, E, x, rows, w.lat, LT);
     decode_send(w, mw, rows, ring);
 }
