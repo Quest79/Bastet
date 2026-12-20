@@ -474,10 +474,12 @@ void TierExperts::ring(int l, int rows, const float* x, const int32_t* ids, cuda
     Impl& p = *impl_;
     moe_ring(ids, rows, p.k, tab(l), x, p.width, l, p.x_dev, p.ids_dev, p.bell_dev, p.seq, stream, false,
              p.direct_on && l < p.pd->layers() ? p.pd->link(l).has : nullptr);
-    if (const cudaError_t ce = cudaMemcpyAsync(p.d_log + (size_t) l * p.pairs, ids, (size_t) rows * p.k * sizeof(int32_t),
-                                               cudaMemcpyDeviceToDevice, stream);
-        ce != cudaSuccess)
-        p.fail(std::string("choice log copy: ") + cudaGetErrorString(ce));
+    if (l < p.learn_layers) {
+        if (const cudaError_t ce = cudaMemcpyAsync(p.d_log + (size_t) l * p.pairs, ids, (size_t) rows * p.k * sizeof(int32_t),
+                                                   cudaMemcpyDeviceToDevice, stream);
+            ce != cudaSuccess)
+            p.fail(std::string("choice log copy: ") + cudaGetErrorString(ce));
+    }
 }
 
 bool TierExperts::peer() const { return impl_->tier->peer() != nullptr; }
@@ -498,12 +500,14 @@ void TierExperts::merge(int l, int rows, const int32_t* ids, float* out, cudaStr
     Impl& p = *impl_;
     moe_merge(ids, rows, p.k, tab(l), p.out_dev, out, p.width, p.bell_dev, p.seq, stream, warm, warm_bytes,
               p.direct_on && l < p.pd->layers() ? p.pd->link(l) : PeerLink{});
-    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
-    cudaStreamIsCapturing(stream, &cs);   // a captured window records the event as its own node
-    if (const cudaError_t ce = cudaEventRecordWithFlags(p.done_ev[(size_t) l], stream,
-                                                        cs == cudaStreamCaptureStatusActive ? cudaEventRecordExternal : cudaEventRecordDefault);
-        ce != cudaSuccess)
-        p.fail(std::string("merge event: ") + cudaGetErrorString(ce));
+    if (l < p.learn_layers) {
+        cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+        cudaStreamIsCapturing(stream, &cs);   // a captured window records the event as its own node
+        if (const cudaError_t ce = cudaEventRecordWithFlags(p.done_ev[(size_t) l], stream,
+                                                            cs == cudaStreamCaptureStatusActive ? cudaEventRecordExternal : cudaEventRecordDefault);
+            ce != cudaSuccess)
+            p.fail(std::string("merge event: ") + cudaGetErrorString(ce));
+    }
 }
 
 void TierExperts::issue_copies() {
