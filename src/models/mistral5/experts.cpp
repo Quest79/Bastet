@@ -333,6 +333,17 @@ struct TierExperts::Impl {
         for (int l = 0; l < n_layers; ++l) {
             const size_t base = (size_t) l * n_expert;
             for (int e = 0; e < n_expert; ++e) {
+                if (tier->is_pruned(l, e)) {
+                    changed = changed || h_tab[base + e] != 0 || h_tab[tab_n() + base + e] != 0;
+                    if (pd) pd->set(l, e, nullptr);
+                    h_tab[base + e] = 0;
+                    on_card[base + e] = 0;
+                    on_peer[base + e] = 0;
+                    on_file[base + e] = 0;
+                    h_tab[tab_n() + base + e] = 0;
+                    blob[base + e] = nullptr;
+                    continue;
+                }
                 const core::ExpertTier::Source s = tier->locate(l, e);
                 unsigned long long t = 0;
                 const uint8_t* hb = nullptr;

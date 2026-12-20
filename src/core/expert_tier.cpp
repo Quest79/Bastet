@@ -264,7 +264,12 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         uint64_t sum = 0;
         for (int l = 0; l < n_layers_; ++l) {
             if (has_per_expert(l)) {
-                for (int r = homed; r < n_expert_; ++r) sum += blob_bytes_at(l, ranked(l, r));
+                int alive_seen = 0;
+                for (int r = 0; r < n_expert_; ++r) {
+                    const uint64_t b = blob_bytes_at(l, ranked(l, r));
+                    if (b == 0) continue;
+                    if (alive_seen++ >= homed) sum += b;
+                }
             } else {
                 sum += (uint64_t) std::max(0, n_expert_ - homed) * s_.layers[(size_t) l].blob_bytes;
             }
@@ -566,6 +571,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
                 const int dt = from_spec ? el.expert_d_type[(size_t) e] : lay.d_type(l, e);
                 const int up = from_spec ? (el.expert_up_type.empty() ? gu : el.expert_up_type[(size_t) e])
                                          : lay.up_type(l, e);
+                if (from_spec && el.expert_bytes[(size_t) e] == 0) continue;   // pruned expert (0 bytes)
                 kernels::cpu::NativeFmt f;
                 if (!uniform_scales(gu, dt) ||
                     !kernels::cpu::native_fmt(gu, dt, s_.n_embd, s_.n_ff, f, err, el.clamp, up)) return false;

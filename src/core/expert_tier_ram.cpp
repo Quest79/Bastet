@@ -58,6 +58,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
         int n_main = 0, n_peer = 0;
         for (int r = 0; r < n_expert_; ++r) {
             const int e = ranked(l, r);
+            if (is_pruned(l, e)) continue;
             const size_t idx = (size_t) l * n_expert_ + e;
             switch (core::policy::place_of_rank(homes_, homes_.main > 0 ? 0 : (int) base_n(l), r)) {
                 case core::policy::Place::Main: {
@@ -209,6 +210,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     if (cudaGetDevice(&main_device) != cudaSuccess) main_device = 0;
     for (int l = 0; l < n_layers_; ++l) {
         for (int e = 0; e < n_expert_; ++e) {
+            if (is_pruned(l, e)) continue;
             const size_t idx = (size_t) l * n_expert_ + (size_t) e;
             core::LoadItem it;
             it.file = experts_file;

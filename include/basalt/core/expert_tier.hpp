@@ -398,11 +398,13 @@ public:
     const std::shared_ptr<kernels::cpu::ExpertPool>& pool_shared() const { return pool_; }
     const kernels::cpu::NativeFmt& fmt(int layer) const { return fmt_[(size_t) layer]; }
     bool has_per_expert_layer(int layer) const { return has_per_expert(layer); }
+    bool is_pruned(int layer, int e) const { return has_per_expert(layer) && blob_bytes_at(layer, e) == 0; }
     const kernels::cpu::NativeFmt& fmt_at(int layer, int e) const {
         return !fmt_at_.empty() && has_per_expert(layer) ? fmt_at_[(size_t) layer * (size_t) n_expert_ + (size_t) e]
                                                          : fmt_[(size_t) layer];
     }
     bool gpu_type_ok(int layer, int e) const {
+        if (is_pruned(layer, e)) return false;
         if (s_.gpu_only_type < 0 || !has_per_expert(layer) || fmt_at_.empty()) return true;
         const kernels::cpu::NativeFmt& f = fmt_at_[(size_t) layer * (size_t) n_expert_ + (size_t) e];
         return f.gu_type == s_.gpu_only_type && f.d_type == s_.gpu_only_type;

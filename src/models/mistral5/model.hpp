@@ -153,6 +153,9 @@ public:
     /// borrows instead.
     bool dense_iq4() const { return dense_quant_ != DenseQuant::Mxfp8; }
     DenseQuant dense_quant() const { return dense_quant_; }
+    const uint8_t* alive_tab(int layer) const {
+        return alive_dev_ ? alive_dev_ + (size_t) layer * (size_t) pack_.geo.n_expert : nullptr;
+    }
     uint64_t prompt_room() const;
 
 private:
@@ -196,6 +199,7 @@ private:
     uint64_t prompt_reserve_bytes_ = 0;
     std::unique_ptr<core::ExpertTier> tier_;
     std::unique_ptr<TierExperts> experts_;
+    uint8_t* alive_dev_ = nullptr;
     float* tier_rows_ = nullptr;
     int stage_experts_ = 0;
     uint64_t stage_slot_ = 0;

@@ -108,6 +108,7 @@ int main(int argc, char** argv) {
         int l = 0, e = 0, t = 0;
         uint64_t soff = 0, dbytes = 0;
         while (pf >> l >> e >> t >> soff >> dbytes) {
+            if (t < 0 || dbytes == 0) continue;   // pruned expert: 0 bytes read, converted, or written
             Job j;
             j.layer = l;
             j.expert = e;

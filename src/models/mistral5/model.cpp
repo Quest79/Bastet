@@ -31,7 +31,9 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <iterator>
+#include <sstream>
 
 namespace basalt::models::mistral5 {
 namespace {
@@ -416,6 +418,64 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
                 if (el.expert_gu_type[(size_t) e] == 39 && el.expert_d_type[(size_t) e] == 39 &&
                     el.expert_bytes[(size_t) e] != mxfp4_blob)
                     return fail("experts.layout: an MXFP4 expert blob has the wrong byte size");
+        }
+    }
+    // REAP pruning mask: built from v8 pruned experts (blob == 0) and/or BASALT_PRUNE_MASK (<layer> <expert> per line).
+    // When nothing is pruned, alive_dev_ stays null so the router runs its bit-exact stock path.
+    {
+        const int n_lay = (int) pack_.experts.size();
+        std::vector<uint8_t> alive_host((size_t) n_lay * (size_t) g.n_expert, 1);
+        int64_t n_pruned = 0;
+        for (int l = 0; l < n_lay; ++l) {
+            const ExpertLayer& el = pack_.experts[(size_t) l];
+            if (!el.has_per_expert()) continue;
+            for (int e = 0; e < g.n_expert; ++e) {
+                if (el.expert_bytes[(size_t) e] == 0) {
+                    alive_host[(size_t) l * (size_t) g.n_expert + (size_t) e] = 0;
+                    ++n_pruned;
+                }
+            }
+        }
+        const bool from_pack = n_pruned > 0;
+        const char* prune_env = std::getenv("BASALT_PRUNE_MASK");
+        bool from_env = false;
+        if (prune_env && prune_env[0] != '\0') {
+            std::ifstream pf(prune_env);
+            if (!pf) return fail(std::string("BASALT_PRUNE_MASK: cannot open ") + prune_env);
+            std::string line;
+            while (std::getline(pf, line)) {
+                if (line.empty() || line[0] == '#') continue;
+                std::istringstream ls(line);
+                int l = -1, e = -1;
+                if (!(ls >> l >> e)) continue;
+                if (l < 0 || e < 0 || e >= g.n_expert)
+                    return fail(std::string("BASALT_PRUNE_MASK: invalid entry '") + line + "'");
+                if (l >= n_lay) continue;   // e.g. MTP layer omitted when --spec < 2
+                uint8_t& slot = alive_host[(size_t) l * (size_t) g.n_expert + (size_t) e];
+                if (slot) {
+                    slot = 0;
+                    ++n_pruned;
+                }
+            }
+            from_env = true;
+        }
+        if (n_pruned > 0) {
+            for (int l = 0; l < n_lay; ++l) {
+                int alive_l = 0;
+                for (int e = 0; e < g.n_expert; ++e)
+                    alive_l += alive_host[(size_t) l * (size_t) g.n_expert + (size_t) e] != 0;
+                if (alive_l < g.n_used)
+                    return fail("pruned layer " + std::to_string(l) + " has only " + std::to_string(alive_l) +
+                                " alive experts (< top_k " + std::to_string(g.n_used) + ")");
+            }
+            alive_dev_ = static_cast<uint8_t*>(device_buf(alive_host.size()));
+            if (!alive_dev_ ||
+                cudaMemcpy(alive_dev_, alive_host.data(), alive_host.size(), cudaMemcpyHostToDevice) != cudaSuccess)
+                return fail("out of device memory for the expert alive mask");
+            const int64_t total_e = (int64_t) n_lay * g.n_expert;
+            basalt::log::info("basalt mistral5", "REAP mask: %lld / %lld experts alive across %d layers (%lld pruned%s%s)",
+                              (long long) (total_e - n_pruned), (long long) total_e, n_lay, (long long) n_pruned,
+                              from_pack ? ", pack" : "", from_env ? (std::string(", env=") + prune_env).c_str() : "");
         }
     }
 

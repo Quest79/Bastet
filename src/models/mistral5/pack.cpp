@@ -167,7 +167,8 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             long long l = -1, e = -1, gt = -1, dt = -1, ut = -1;
             unsigned long long blob = 0;
             if (!(ls >> tag >> l >> e >> gt >> dt >> ut >> blob) || tag != 'e' || l < 0 || l >= n_layers || e < 0 ||
-                e >= g.n_expert || blob == 0) {
+                e >= g.n_expert || (blob == 0 && !(gt == -1 && dt == -1 && ut == -1)) ||
+                (blob > 0 && (gt < 0 || dt < 0 || ut < 0))) {
                 err = "experts.layout: bad v8 expert line '" + line + "'";
                 return false;
             }
