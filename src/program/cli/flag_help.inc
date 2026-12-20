@@ -126,6 +126,8 @@
 "                       of the batched prompt path (default 64, 0 = off)\n"
 "  --suffix-draft N     prompt lookup: draft from an earlier repeat of the last N+ tokens of context\n"
 "                       when it pays (default 3; 0 = MTP only)\n"
+"  --draft-min-conf P   CLI generate: keep drafts while their joint acceptance chance is at least P\n"
+"                       (0 = verify every draft; lossless)\n"
 "  --spec N             speculative decoding: verify windows of at most N tokens (the last accepted\n"
 "                       token plus up to N-1 MTP drafts, sized per window by the drafts' joint chance\n"
 "                       of acceptance against a threshold adapted per request); 0 or 1 = no\n"

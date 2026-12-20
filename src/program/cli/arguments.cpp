@@ -287,6 +287,13 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::spec: o.spec = (int) v.number; o.spec_given = true; break;
     case Flag::spec_oracle: o.spec_oracle = text; break;
     case Flag::suffix_draft: o.suffix_draft = (int) v.number; break;
+    case Flag::draft_min_conf:
+        if (!std::isfinite(v.real) || v.real < 0.0 || v.real > 1.0) {
+            basalt::log::error("basalt", "--draft-min-conf needs a finite number in [0, 1]");
+            return 2;
+        }
+        o.draft_min_conf = (float) v.real;
+        break;
     case Flag::draft_log: diag.draft_log = text; break;
     case Flag::diag_teacher: o.diag_teacher = true; break;
     case Flag::diag_rows: o.diag_rows = (int) v.number; break;

@@ -134,6 +134,7 @@ struct CommonOptions {
     /// of the drafter's drafts, where the draft policy expects it to pay (basalt/spec/draft_policy.hpp).  Read by the models
     /// that take --suffix-draft; 0 = the drafter only.
     int suffix_draft = model::flag_default::suffix_draft;
+    float draft_min_conf = 0.0f;       ///< --draft-min-conf P: CLI generate DraftNeed cutoff on cumulative draft confidence (0 = off)
     /// The MTP's own window cap (0 = --spec): with --spec 6 --mtp-max-t 4 the long windows come from suffix matches.
     /// Read by the models with an MTP; the serve INFO line reports it for every model.
     int mtp_max_t = model::flag_default::mtp_max_t;

@@ -242,18 +242,20 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
     return {};
 }
 
-model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed&) {
+model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need) {
     n = 0;
     if (!m_.mtp()) return {model::Status::NotImplemented, "mistral5: drafting is off (--spec below 2)"};
     if (ds_.pending == 0) return {};
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the drafter failed"};
     std::string err;
     if (m_.experts()->failed(err)) return {model::Status::Error, "mistral5: the drafter: " + err};
-    n = std::min(ds_.pending, max_n);
-    for (int i = 0; i < n; ++i) {
+    const int got = std::min(ds_.pending, max_n);
+    for (int i = 0; i < got; ++i) {
         ids[i] = ds_.io_h[kMaxDrafts + 1 + i];
         const float v = ds_.lp_h[(size_t) i * bk::kLogprobStride];
         conf[i] = m_.draft_map() ? v : std::exp(v);   // a subset's probability, else a log probability
+        if (need && !need(conf, i, got)) break;
+        n = i + 1;
     }
     ds_.pending = 0;
     return {};

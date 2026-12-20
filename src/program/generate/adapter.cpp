@@ -210,7 +210,7 @@ bool adapter_prompt(basalt::model::ModelSession& sess, const std::vector<int32_t
 int adapter_generate(basalt::model::ModelSession* sess, const std::vector<int64_t>& prompt, int64_t max_new,
                             const std::vector<int64_t>& stop_ids, const std::vector<std::string>& images,
                             const std::vector<int64_t>& image_at, const std::vector<int64_t>& oracle, bool teacher,
-                     const basalt::kernels::SamplerParams& sampling) {
+                     const basalt::kernels::SamplerParams& sampling, float draft_min_conf) {
     if (prompt.empty()) {
         basalt::log::error("basalt generate", "empty prompt: supply --tokens or --tokens-file");
         return 2;
@@ -292,8 +292,16 @@ int adapter_generate(basalt::model::ModelSession* sess, const std::vector<int64_
                 ++n_draft;
             }
         } else if (cap > 1) {
+            basalt::model::ModelSession::DraftNeed need;
+            if (draft_min_conf > 0.0f) {
+                need = [draft_min_conf](const float* chance, int j, int) {
+                    double joint = 1.0;
+                    for (int k = 0; k <= j; ++k) joint *= (double) chance[k];
+                    return joint >= (double) draft_min_conf;
+                };
+            }
             basalt::model::Result dres = sess->draft_begin(next, pos, cap - 1);
-            if (dres.ok()) dres = sess->draft_end(drafts.data(), conf.data(), cap - 1, n_draft, {});   // a fixed window verifies every draft
+            if (dres.ok()) dres = sess->draft_end(drafts.data(), conf.data(), cap - 1, n_draft, need);
             if (dres.ok() && !basalt::core::diagnostics().draft_log.empty()) {   // --draft-log: the position, the anchor and the drafts of each window
                 if (std::FILE* f = basalt::platform::open_file_utf8(basalt::core::diagnostics().draft_log, "a")) {
                     std::fprintf(f, "D %lld %d", (long long) pos, next);
@@ -585,7 +593,7 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
         sampler.draw_drafts = false;   // the reply follows the seed at any window (sampler.hpp)
         if (sampler.greedy) basalt::log::info("basalt generate", "sampling greedy");
         else basalt::log::info("basalt generate", "sampling temperature=%g top_k=%d top_p=%g seed=%llu", (double) sampler.temperature, sampler.top_k, (double) sampler.top_p, (unsigned long long) sampler.seed);
-        return adapter_generate(started.sessions.front().get(), o.tokens, o.max_new, stop, o.images, o.image_at, oracle, o.diag_teacher, sampler);
+        return adapter_generate(started.sessions.front().get(), o.tokens, o.max_new, stop, o.images, o.image_at, oracle, o.diag_teacher, sampler, o.draft_min_conf);
     } catch (const std::exception& e) {
         return fatal_start_error(e.what());
     }

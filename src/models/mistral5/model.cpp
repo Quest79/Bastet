@@ -653,7 +653,7 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
     prompt_reserve_bytes_ = 0;
     bool any_v8 = false;
     for (const ExpertLayer& el : pack_.experts) any_v8 = any_v8 || el.has_per_expert();
-    if (tier_->main_card_homes() > 0 && !any_v8) {
+    if (tier_->main_card_homes() > 0 && !any_v8 && !dense_iq4()) {
         int max_off = 0;
         const int layers = (int) pack_.experts.size();
         for (int l = 0; l < layers; ++l) {
