@@ -80,4 +80,10 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+/// Whether the env-gated full route/activation dump (BASALT_DUMP_ROUTE_FILE) is active.
+bool route_dump_enabled();
+/// Append one MoE layer's routed latent inputs, expert ids, gate weights, and optional expert output L2 norms to BASALT_DUMP_ROUTE_FILE.
+void dump_layer_route(int layer, int rows, int width, int k, const float* lat, const int32_t* ids, const float* rw,
+                      const float* ex_rows, cudaStream_t stream);
+
 }  // namespace basalt::models::mistral5

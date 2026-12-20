@@ -267,6 +267,8 @@ void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows,
         prompt_->route(x, rows, mw.router.w, mw.bias, ra, mw.lat_down.w, w.rlog, w.ids, w.rw, w.lat, stream_);
         prompt_->latent(w.lat, rows, stream_);
         prompt_->experts(mw.layer, w.ids, rows, w.ex_rows, stream_);
+        if (route_dump_enabled())
+            dump_layer_route(mw.layer, rows, g_.n_latent, g_.n_used, w.lat, w.ids, w.rw, w.ex_rows, stream_);
     } else {
         moe_route(w, mw, x, rows, ring);
         decode_own(w, mw, rows);

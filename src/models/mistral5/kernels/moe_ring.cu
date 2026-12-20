@@ -97,7 +97,35 @@ __global__ void __launch_bounds__(kRingThreads) moe_merge_kernel(const int32_t* 
     for (int c = threadIdx.x; c < width; c += kRingThreads) o[c] = __ldcv(src + (size_t) p * width + c);
 }
 
+__global__ void __launch_bounds__(kRingThreads) row_l2_norms_kernel(const float* __restrict__ x, int rows, int width,
+                                                                   float* __restrict__ out) {
+    const int r = blockIdx.x;
+    if (r >= rows) return;
+    const float* row = x + (size_t) r * width;
+    float sum = 0.0f;
+    for (int c = threadIdx.x; c < width; c += kRingThreads) {
+        const float v = row[c];
+        sum += v * v;
+    }
+    for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, off);
+    __shared__ float warp[kRingThreads / 32];
+    const int tid = threadIdx.x;
+    if ((tid & 31) == 0) warp[tid >> 5] = sum;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (int i = 0; i < kRingThreads / 32; ++i) tot += warp[i];
+        out[r] = sqrtf(tot);
+    }
+}
+
 }  // namespace
+
+void row_l2_norms(const float* x, int rows, int width, float* out, void* stream) {
+    if (rows <= 0) return;
+    row_l2_norms_kernel<<<(unsigned) rows, kRingThreads, 0, (cudaStream_t) stream>>>(x, rows, width, out);
+    check("row_l2_norms");
+}
 
 void moe_ring(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* x, int width, int layer,
               float* x_m, int32_t* ids_m, MoeBell* bell, uint32_t* seq, void* stream, bool peer_only, const uint8_t* peer_has) {

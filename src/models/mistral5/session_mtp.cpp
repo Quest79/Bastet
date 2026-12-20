@@ -7,6 +7,7 @@
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/router.hpp"
 #include "basalt/kernels/row_norm.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "models/mistral5/experts.hpp"
@@ -32,6 +33,16 @@ bool Session::mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, 
         embed_rows(m_.embedding(), w.io, n, E, w.xr, stream_);
         mtp_concat(w.xr, h + (size_t) r0 * E, mt.enorm, mt.hnorm, g_.rms_eps, n, E, w.proj, stream_);   // proj: 2 E a row and more
         mx8(w, mt.eh, w.proj, n, w.xf);
+        if (route_dump_enabled() && chunk) {
+            bk::rms_norm_rows(w.xf, mt.moe.norm, n, E, g_.rms_eps, w.xr, stream_);
+            bk::RouterArgs ra;
+            ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = g_.n_used;
+            ra.weight_scale = g_.routed_scale, ra.gate = bk::RouterGate::Sigmoid;
+            ra.alive = m_.alive_tab(mt.moe.layer);
+            prompt_->route(w.xr, n, mt.moe.router.w, mt.moe.bias, ra, mt.moe.lat_down.w,
+                           w.rlog, w.ids, w.rw, w.lat, stream_);
+            dump_layer_route(mt.moe.layer, n, g_.n_latent, g_.n_used, w.lat, w.ids, w.rw, nullptr, stream_);
+        }
         bk::rms_norm_rows(w.xf, mt.attn_norm, n, E, g_.rms_eps, w.xa, stream_);
         sdsa_keys(w, mt.sdsa, mtp_cache_, w.xa, n, w.io + w.R, true);
     }

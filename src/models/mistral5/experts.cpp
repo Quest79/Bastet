@@ -685,4 +685,76 @@ bool TierExperts::failed(std::string& err) const {
     return true;
 }
 
+bool route_dump_enabled() {
+    static const bool enabled = [] {
+        const char* p = std::getenv("BASALT_DUMP_ROUTE_FILE");
+        return p && p[0] != '\0';
+    }();
+    return enabled;
+}
+
+void dump_layer_route(int layer, int rows, int width, int k, const float* lat, const int32_t* ids, const float* rw,
+                      const float* ex_rows, cudaStream_t stream) {
+    if (!route_dump_enabled() || rows <= 0) return;
+    struct Dumper {
+        std::mutex mu;
+        FILE* f = nullptr;
+        float* d_norms = nullptr;
+        size_t cap_pairs = 0;
+        std::vector<float> h_lat, h_rw, h_ynorm;
+        std::vector<int32_t> h_ids;
+        Dumper() {
+            const char* p = std::getenv("BASALT_DUMP_ROUTE_FILE");
+            if (p && p[0] != '\0') f = std::fopen(p, "wb");
+            if (!f) basalt::log::warn("basalt mistral5", "BASALT_DUMP_ROUTE_FILE could not be opened: %s", p ? p : "");
+        }
+        ~Dumper() {
+            if (f) std::fclose(f);
+            if (d_norms) cudaFree(d_norms);
+        }
+    };
+    static Dumper d;
+    std::lock_guard<std::mutex> lk(d.mu);
+    if (!d.f) return;
+    const size_t n_lat = (size_t) rows * (size_t) width;
+    const size_t n_pairs = (size_t) rows * (size_t) k;
+    d.h_lat.resize(n_lat);
+    d.h_ids.resize(n_pairs);
+    d.h_rw.resize(n_pairs);
+    const bool has_ynorm = ex_rows != nullptr;
+    if (has_ynorm) {
+        if (n_pairs > d.cap_pairs) {
+            if (d.d_norms) cudaFree(d.d_norms);
+            d.d_norms = nullptr;
+            if (cudaMalloc(&d.d_norms, n_pairs * sizeof(float)) != cudaSuccess) {
+                cudaGetLastError();
+                basalt::log::warn("basalt mistral5", "route dump: d_norms cudaMalloc failed");
+                return;
+            }
+            d.cap_pairs = n_pairs;
+        }
+        d.h_ynorm.resize(n_pairs);
+        row_l2_norms(ex_rows, (int) n_pairs, width, d.d_norms, stream);
+        cudaMemcpyAsync(d.h_ynorm.data(), d.d_norms, n_pairs * sizeof(float), cudaMemcpyDeviceToHost, stream);
+    }
+    cudaMemcpyAsync(d.h_lat.data(), lat, n_lat * sizeof(float), cudaMemcpyDeviceToHost, stream);
+    cudaMemcpyAsync(d.h_ids.data(), ids, n_pairs * sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
+    cudaMemcpyAsync(d.h_rw.data(), rw, n_pairs * sizeof(float), cudaMemcpyDeviceToHost, stream);
+    if (cudaStreamSynchronize(stream) != cudaSuccess) {
+        cudaGetLastError();
+        basalt::log::warn("basalt mistral5", "route dump: sync failed at layer %d", layer);
+        return;
+    }
+    struct {
+        uint32_t magic;
+        int32_t layer, rows, width, k, has_ynorm;
+    } hdr{0x3144354du, layer, rows, width, k, has_ynorm ? 1 : 0};
+    std::fwrite(&hdr, sizeof(hdr), 1, d.f);
+    std::fwrite(d.h_lat.data(), sizeof(float), n_lat, d.f);
+    std::fwrite(d.h_ids.data(), sizeof(int32_t), n_pairs, d.f);
+    std::fwrite(d.h_rw.data(), sizeof(float), n_pairs, d.f);
+    if (has_ynorm) std::fwrite(d.h_ynorm.data(), sizeof(float), n_pairs, d.f);
+    std::fflush(d.f);
+}
+
 }  // namespace basalt::models::mistral5
