@@ -358,7 +358,8 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     // that slice's size; share the machine's whole expert RAM room proportionally across the slices so split tiers do
     // not each claim the whole host RAM and falsely switch from VRAM homes to copies-only.
     const uint64_t whole_room = core::ram_tier_room(total > host_bytes_ ? total - host_bytes_ : 0, tier_reserve, true, pin_limit);
-    const uint64_t slice_room = core::policy::split_ram_share(whole_room, n_layers_, s_.profile_layers);
+    const uint64_t slice_room = core::policy::split_ram_share(whole_room, n_layers_,
+                                                              s_.profile_tail_drop ? 0 : s_.profile_layers);
     const int eff_main = std::min(main_homes, std::max(0, n_expert_ - std::min(peer_slots, n_expert_)));
     const uint64_t cap_places =
         any_per_expert
@@ -620,7 +621,9 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         // the reserve: refills read through the file cache would grow the cache into that reserve between requests (and
         // the RAM guard then holds or stops them), so they go around it. With an explicit budget the room left is the
         // user's to choose, and the reads stay cached and concurrent.
-        const bool refill_around_cache = !ram_given && (split_stage() || !peers_.empty());
+        bool refill_around_cache = !ram_given && (split_stage() || !peers_.empty());
+        if (const char* env = std::getenv("BASALT_REFILL_UNBUFFERED"); env && env[0] != '\0')
+            refill_around_cache = env[0] != '0';
         if (!reads_.open(s_.path, s_.fd, err, /*mapped_elsewhere=*/!refill_around_cache)) return false;
         uses_.assign((size_t) n_layers_ * n_expert_, 0);
     }

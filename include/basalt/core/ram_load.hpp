@@ -6,6 +6,7 @@
 #include "basalt/platform/memory.hpp"
 
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <string>
 #include <vector>
@@ -167,15 +168,29 @@ struct FileCache {
 /// The least RAM left to the OS file cache while any expert is read from the file.
 inline constexpr uint64_t kMinFileCacheBytes = 4ull << 30;
 
+/// Runtime floor (defaults to kMinFileCacheBytes; override via BASALT_FILE_CACHE_MIN_MIB for controlled A/B sweeps).
+inline uint64_t min_file_cache_bytes() {
+    static const uint64_t v = []() -> uint64_t {
+        const char* env = std::getenv("BASALT_FILE_CACHE_MIN_MIB");
+        if (!env || env[0] == '\0') return kMinFileCacheBytes;
+        char* end = nullptr;
+        const unsigned long long mib = std::strtoull(env, &end, 10);
+        if (end == env || *end != '\0') return kMinFileCacheBytes;
+        return (mib > 16384 ? 16384ull : (uint64_t) mib) << 20;
+    }();
+    return v;
+}
+
 /// The file cache's floor while `file_bytes` of `want_bytes` experts are read from the file: one prompt chunk's reads
-/// and the file-held share of two layers (the one computed and the one read ahead), at least kMinFileCacheBytes; 0
+/// and the file-held share of two layers (the one computed and the one read ahead), at least min_file_cache_bytes(); 0
 /// when nothing is read from the file.  Pages evicted before their layer is over are read again at drive speed, and
 /// with swap the reclaim moves the rest of the system out instead.
 inline uint64_t file_cache_floor(uint64_t file_bytes, uint64_t want_bytes, const FileCache& c) {
     if (file_bytes == 0) return 0;
     const double share = want_bytes > file_bytes ? (double) file_bytes / (double) want_bytes : 1.0;
     const uint64_t pass = c.prompt_file_bytes + 2 * ((uint64_t) ((double) c.layer_bytes * share) + 1);
-    return pass > kMinFileCacheBytes ? pass : kMinFileCacheBytes;
+    const uint64_t floor_min = min_file_cache_bytes();
+    return pass > floor_min ? pass : floor_min;
 }
 
 /// The RAM a tier sized by ram_tier_room(avail, reserve, pinned) also leaves free, toward `want_bytes` of experts: 0

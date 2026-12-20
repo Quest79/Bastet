@@ -443,6 +443,11 @@ struct TierExperts::Impl {
             }
         }
         tier->begin_token(log_rows);
+        static const bool batch_misses = [] {
+            const char* v = std::getenv("BASALT_BATCH_MISSES");
+            return !v || v[0] != '0';
+        }();
+        if (batch_misses && !tier->begin_miss_batch(err)) return false;
         for (int l = 0; l < learn_layers; ++l) {   // the MTP block's experts move with the main layers' only
             const int32_t* ids = h_log + (size_t) l * pairs;
             int nu = 0;
@@ -456,10 +461,17 @@ struct TierExperts::Impl {
             if (nu == 0) continue;
             tier->stamps_of(l, uniq.data(), nu, before.data());
             core::ExpertTier::Lookup lk;
-            if (!tier->lookup(l, uniq.data(), nu, lk, err)) return false;
+            if (!tier->lookup(l, uniq.data(), nu, lk, err)) {
+                if (batch_misses) {
+                    std::string ignore;
+                    tier->flush_miss_batch(ignore);
+                }
+                return false;
+            }
             tier->promote(l, lk);
             tier->stamp_rows(l, ids, log_rows, k, row_kept.data(), uniq.data(), nu, before.data());
         }
+        if (batch_misses && !tier->flush_miss_batch(err)) return false;
         log_rows = 0;
         return true;
     }

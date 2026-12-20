@@ -102,6 +102,9 @@ struct ExpertTierSpec {
     /// computing `plan_homes`'s `ram_cap` (`core::policy::split_ram_share`). 0/0: the tier owns every MoE layer.
     int profile_layers = 0;
     int profile_layer_lo = 0;
+    /// True when `profile_layers` only exceeds `n_layers_` to drop trailing layers (e.g. an unused MTP drafter layer)
+    /// from the profile on a single GPU, not because this tier is a `--gpu-mode split` stage.
+    bool profile_tail_drop = false;
     /// CPU uses that earn a slot (policy::count_use) for every placement; 0: the repeat-miss rule with RAM holding all
     /// experts and kPromoteUses with the file's, the way the first model ran them.
     int admit_uses = 0;
@@ -338,6 +341,10 @@ public:
 
     /// The copies under way land: every expert is in its place. A prompt reads the places, so it comes first.
     void settle();
+    /// Batches `read_misses` across multiple layers inside one learning pass so `FileReads` runs one overlapped NVMe
+    /// queue instead of stalling once per layer. Call `flush_miss_batch` right after the loop (even on lookup error).
+    bool begin_miss_batch(std::string& err);
+    bool flush_miss_batch(std::string& err);
     /// Where a resident copy of (layer, e) lives: a main card slot, a second card slot or the pinned RAM tier; all null
     /// when only the file has it. Read-only: no stamp, no promotion.
     struct Source {
@@ -487,7 +494,7 @@ private:
     void apply(const Pending& p);
     void apply(const PeerMove& m);
     /// A layer split's stage: each stage opens a tier of its own on the card that runs its layers.
-    bool split_stage() const { return s_.profile_layers > 0 && peers_.empty(); }
+    bool split_stage() const { return s_.profile_layers > 0 && !s_.profile_tail_drop && peers_.empty(); }
     bool load_ram(core::LoadPlan& reads, std::string& err);
     bool land_ram(std::string& err);
     bool open_share(size_t card, std::string& err);
@@ -689,7 +696,8 @@ private:
     uint64_t token_ = 0;
     platform::MappedFile file_;             ///< the experts section
     core::FileReads reads_;                       ///< open when the file holds experts and the RAM tier caches them
-    std::vector<core::FileReads::Blob> blobs_;    ///< the reads of the last lookup
+    std::vector<core::FileReads::Blob> blobs_;    ///< the reads of the last lookup (or active miss batch)
+    bool batch_reads_ = false;
     std::vector<uint16_t> uses_;            ///< [layer * n_expert + e] CPU uses toward a promotion, with reads_ open
     int64_t read_ = 0;                      ///< experts read into the RAM tier
     uint64_t host_bytes_ = 0;               ///< what the model's host buffers took

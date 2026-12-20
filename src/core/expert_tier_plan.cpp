@@ -696,11 +696,30 @@ void ExpertTier::grow() {
     grow_finish();
 }
 
-bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading, std::string& err) {
+bool ExpertTier::begin_miss_batch(std::string& err) {
+    if (!reads_.is_open()) return true;
     if (!await_reads(err)) return false;
+    blobs_.clear();
+    batch_reads_ = true;
+    return true;
+}
+
+bool ExpertTier::flush_miss_batch(std::string& err) {
+    if (!batch_reads_) return true;
+    batch_reads_ = false;
+    if (blobs_.empty()) return true;
+    read_ += (int64_t) blobs_.size();
+    reads_.start(blobs_);
+    return true;
+}
+
+bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading, std::string& err) {
+    if (!batch_reads_) {
+        if (!await_reads(err)) return false;
+        blobs_.clear();
+    }
     const size_t base = (size_t) layer * n_expert_;
     const bool tiered_ram = !ram_slot_cap_.empty() && !ram_slot_cap_[(size_t) layer].empty();
-    blobs_.clear();
     for (int i = 0; i < k; ++i) {
         reading[i] = false;
         const int e = ids[i];
@@ -736,7 +755,7 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
         blobs_.push_back({blob_off_at(layer, e), blob_bytes_at(layer, e), ram_place_ptr(layer, ram_idx_[base + e])});
         reading[i] = true;
     }
-    if (blobs_.empty()) return true;
+    if (batch_reads_ || blobs_.empty()) return true;
     read_ += (int64_t) blobs_.size();
     reads_.start(blobs_);
     return true;
