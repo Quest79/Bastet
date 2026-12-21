@@ -53,8 +53,10 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
 class PromptPath {
 public:
     static constexpr int kMaxChunk = 16384;
+    static constexpr int kMaxHybridChunk = 32768;
     static constexpr int kHomeChunk = 8192;   // the chunk held beside the tier and elastic KV (as DeepSeek/ERNIE hold 8192)
     static constexpr int kMinChunk = 512;
+    static constexpr int kSbRing = 8;
 
     explicit PromptPath(Mistral5Model& m);
     ~PromptPath();
@@ -113,12 +115,11 @@ public:
     void experts(int l, const int32_t* ids, int rows, float* out, cudaStream_t st);
 
     // ---- hybrid MMQ + sub-batched MoE prefill (IQ4_NL/IQ4_XS dense + mixed MXFP4/Q3_K/Q2_K experts) ----
+    bool hybrid_mode() const;
+    int max_chunk() const { return hybrid_mode() ? kMaxHybridChunk : kMaxChunk; }
     bool hybrid_active() const { return hybrid_; }
     int hybrid_micro_rows() const { return hybrid_micro_; }
     int hybrid_chunk_rows() const { return hybrid_super_; }
-    float* hybrid_streams_dev(int r0) const {
-        return hy_streams_d_ ? hy_streams_d_ + (size_t) r0 * kStreams * m_.geo().n_embd : nullptr;
-    }
     void hybrid_load_streams(int r0, int n, float* dst, cudaStream_t st) const;
     void hybrid_store_streams(int r0, int n, const float* src, cudaStream_t st) const;
     float* hybrid_lat() const { return hy_lat_; }
@@ -130,11 +131,32 @@ public:
     /// through `staging_` into MMQ int8 tensor cores (or FP8 for spilled MXFP4).
     void hybrid_experts(int l, const float* lat, const int32_t* ids, const float* rw, int T, float* sum_lat,
                         cudaStream_t st);
+    struct HybridProf {
+        bool on = false;
+        double non_moe_ms = 0, phase_a_ms = 0, sort_ms = 0, vram_ms = 0;
+        double ram_copy_wait_ms = 0, ram_dq_ms = 0, ram_mmq_ms = 0;
+        double c_mixer_ms = 0, c_gdp_ms = 0, c_gdp_gemm_ms = 0, c_gdp_scan_ms = 0;
+        double c_sdsa_ms = 0, c_sdsa_gemm_ms = 0, c_sdsa_attn_ms = 0, c_shared_ms = 0, c_latup_ms = 0;
+        uint64_t ram_bytes = 0, ram_copies = 0, ram_batches = 0, vram_batches = 0;
+    };
+    HybridProf& hybrid_prof() { return hy_prof_; }
+    void hybrid_cache_begin();
+    bool hybrid_cache_mx(const Mx8& m, void* stream);
+    bool hybrid_can_batch_mx(const Mx8& m, int T, int rows) const;
+    bool hybrid_mx_batched(const Mx8& m, const float* x_fp32, int rows, float* y_fp32, cudaStream_t st);
+    void bf16_tmp(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y,
+                  uint16_t* xb_buf, cudaStream_t st);
+    void* hybrid_sb_xq_h() const { return sb_xq_h_; }
+    bool hybrid_mlp_batched(const Mx8& up, const Mx8& down, const float* x_fp32, int rows, float* y_fp32, cudaStream_t st);
+    bool hybrid_can_batch_mlp(const Mx8& up, const Mx8& down, int rows) const;
+    int hybrid_batch_mlp_cap(const Mx8& up, const Mx8& down, int T) const;
+    void hybrid_prof_log(int T, double total_ms) const;
 
 private:
     bool hybrid_begin(cudaStream_t st, int rows, bool& windows, std::string& err);
     cudaError_t hybrid_alloc(int super_T, int micro_R, bool gpu_streams, int max_sb_pairs, uint64_t staging_half,
-                             int64_t score_cap, uint64_t blas_ws_bytes, int64_t max_mlp_rows, bool has_iq4);
+                             int64_t score_cap, uint64_t blas_ws_bytes, int64_t max_mlp_rows, bool has_iq4,
+                             int q2_mx_cap, bool need_mmq_experts, bool need_mlp_h);
     void gemm_xb(const uint16_t* w, int64_t n_out, int64_t K, int rows, float* y, int64_t ld_y, bool accumulate,
                  cudaStream_t st);
     void plan_rows(int rows, cudaStream_t st);
@@ -149,20 +171,35 @@ private:
     std::unique_ptr<Work> w_;
     std::unique_ptr<prefill::mmq::Context> mmq_;
     cudaStream_t copy_ = nullptr;
-    cudaEvent_t copied_[2] = {}, done_[2] = {}, staged_ = nullptr;
+    cudaEvent_t copied_[2] = {}, done_[2] = {}, meta_done_[kSbRing] = {}, staged_ = nullptr;
     int32_t* io_h_ = nullptr;           // pinned [2][kMaxChunk]
     std::vector<void*> bufs_;
     bool began_ = false;
     bool hybrid_ = false;
     int hybrid_micro_ = 0;
     int hybrid_super_ = 0;
-    int hybrid_fit_ = kMaxChunk;
+    int hybrid_fit_ = kMaxHybridChunk;
     int max_sb_pairs_ = 0;
     uint64_t staging_half_ = 0;
     uint64_t held_hybrid_ = 0;
     uint64_t blas_ws_bytes_ = 0;
-    float* hy_streams_d_ = nullptr;     // [T][kStreams][E] if on GPU
-    float* hy_streams_h_ = nullptr;     // pinned [T][kStreams][E] if host-backed
+    uint16_t* hy_streams_d_ = nullptr;  // BF16 [T][kStreams][E] if on GPU
+    uint16_t* hy_streams_h_ = nullptr;  // pinned BF16 [T][kStreams][E] if host-backed
+    uint16_t* hy_stream_tmp_ = nullptr; // BF16 [micro_R][kStreams][E] staging when host-backed
+    uint8_t* hy_bounce_h_[2] = {};      // pinned host bounce for pageable RAM experts
+    uint64_t hy_bounce_half_ = 0;
+    uint8_t* hy_q2mx_buf_ = nullptr;    // [q2_mx_cap] MXFP8-expanded Q2_K experts (also reused for IQ4_NL dense cache)
+    uint64_t iq4_mx_buf_bytes_ = 0;     // usable byte size of hy_q2mx_buf_ when IQ4_NL -> MXFP8 is enabled
+    uint64_t hy_cache_used_ = 0;
+    std::vector<std::pair<const uint8_t*, uint64_t>> hy_cache_;
+    int q2_mx_cap_ = 0;
+    const uint8_t** hy_dq_src_d_[2] = {};
+    uint8_t** hy_dq_dst_d_[2] = {};
+    const uint8_t** hy_dq_src_h_[2] = {};
+    uint8_t** hy_dq_dst_h_[2] = {};
+    struct CopyPool;
+    std::unique_ptr<CopyPool> copy_pool_;
+    HybridProf hy_prof_;
     float* hy_lat_ = nullptr;           // [T][LT]
     float* hy_sum_lat_ = nullptr;       // [T][LT]
     int32_t* hy_ids_ = nullptr;         // [T][k]
@@ -177,15 +214,15 @@ private:
     int32_t* sb_dst_ = nullptr;         // [max_sb_pairs]
     int32_t* sb_iota_ = nullptr;        // [max_sb_pairs] 0..max_sb_pairs-1
     int32_t* sb_blk_ = nullptr;         // [n_expert + 1]
-    int32_t* sb_bounds_d_[2] = {};      // [n_expert + 1]
-    const void** sb_up_ptrs_d_[2] = {}; // [n_expert]
-    const void** sb_dn_ptrs_d_[2] = {}; // [n_expert]
-    PairSlice* sb_slices_d_[2] = {};    // [n_expert]
-    int32_t* bounds_h_ = nullptr;       // pinned [n_expert + 1]
-    int32_t* sb_bounds_h_[2] = {};      // pinned [n_expert + 1]
-    const void** sb_up_ptrs_h_[2] = {}; // pinned [n_expert]
-    const void** sb_dn_ptrs_h_[2] = {}; // pinned [n_expert]
-    PairSlice* sb_slices_h_[2] = {};    // pinned [n_expert]
+    int32_t* sb_bounds_d_[kSbRing] = {};      // [n_expert + 1]
+    const void** sb_up_ptrs_d_[kSbRing] = {}; // [n_expert]
+    const void** sb_dn_ptrs_d_[kSbRing] = {}; // [n_expert]
+    PairSlice* sb_slices_d_[kSbRing] = {};    // [n_expert]
+    int32_t* bounds_h_ = nullptr;             // pinned [n_expert + 1]
+    int32_t* sb_bounds_h_[kSbRing] = {};      // pinned [n_expert + 1]
+    const void** sb_up_ptrs_h_[kSbRing] = {}; // pinned [n_expert]
+    const void** sb_dn_ptrs_h_[kSbRing] = {}; // pinned [n_expert]
+    PairSlice* sb_slices_h_[kSbRing] = {};    // pinned [n_expert]
     struct ExpertMeta {
         uint8_t gu_type = 0, d_type = 0;
         uint64_t bytes = 0, down_off = 0;

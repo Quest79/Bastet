@@ -19,8 +19,17 @@
 #include <cublas_v2.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdlib>
+#include <cstring>
+#include <emmintrin.h>
+#include <functional>
 #include <map>
+#include <mutex>
 #include <set>
+#include <thread>
 
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
@@ -30,9 +39,11 @@ namespace {
 
 constexpr uint64_t kBlasWorkspace = 32ull << 20;
 
+constexpr int kTypeQ2K = 10;
 constexpr int kTypeIq4Nl = 20;
 constexpr int kTypeIq4Xs = 23;
 constexpr int kTypeMxfp4 = 39;
+constexpr uint64_t kQ2MxBlockBytes = 132;
 constexpr uint64_t kMiB = 1ull << 20;
 constexpr uint64_t kMargin = 256 * kMiB;   // beside the path's own bytes: the products' launch scratch
 constexpr uint64_t kHybridMargin = 48 * kMiB;
@@ -50,6 +61,157 @@ uint64_t pass_row_bytes(const Geometry& g) { return (uint64_t) kStreams * g.n_em
 
 static_assert(PromptPath::kMaxChunk == kGridRows, "a grid chunk is one chunk of the prompt path");
 
+static void memcpy_nt(uint8_t* dst, const uint8_t* src, size_t n) {
+    if ((((uintptr_t) dst | (uintptr_t) src) & 15u) == 0 && n >= 4096) {
+        size_t i = 0;
+        const size_t n16 = n & ~size_t(63);
+        for (; i < n16; i += 64) {
+            const __m128i a = _mm_loadu_si128((const __m128i*) (src + i));
+            const __m128i b = _mm_loadu_si128((const __m128i*) (src + i + 16));
+            const __m128i c = _mm_loadu_si128((const __m128i*) (src + i + 32));
+            const __m128i d = _mm_loadu_si128((const __m128i*) (src + i + 48));
+            _mm_stream_si128((__m128i*) (dst + i), a);
+            _mm_stream_si128((__m128i*) (dst + i + 16), b);
+            _mm_stream_si128((__m128i*) (dst + i + 32), c);
+            _mm_stream_si128((__m128i*) (dst + i + 48), d);
+        }
+        if (i < n) std::memcpy(dst + i, src + i, n - i);
+        _mm_sfence();
+        return;
+    }
+    std::memcpy(dst, src, n);
+}
+
+struct PromptPath::CopyPool {
+    struct Job {
+        uint8_t* dst;
+        const uint8_t* src;
+        uint64_t bytes;
+        uint64_t stage_off;
+    };
+    explicit CopyPool(int n_workers) {
+        workers_.reserve((size_t) n_workers);
+        for (int i = 0; i < n_workers; ++i) {
+            workers_.emplace_back([this] {
+                uint64_t seen = 0;
+                for (;;) {
+                    const Job* jobs = nullptr;
+                    size_t n = 0;
+                    {
+                        std::unique_lock<std::mutex> lk(mtx_);
+                        cv_work_.wait(lk, [&] { return stop_ || gen_ != seen; });
+                        if (stop_) return;
+                        seen = gen_;
+                        jobs = jobs_;
+                        n = n_jobs_;
+                    }
+                    for (;;) {
+                        const size_t j = next_.fetch_add(1, std::memory_order_relaxed);
+                        if (j >= n) break;
+                        memcpy_nt(jobs[j].dst, jobs[j].src, (size_t) jobs[j].bytes);
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(mtx_);
+                        if (--active_ == 0) cv_done_.notify_one();
+                    }
+                }
+            });
+        }
+        prod_ = std::thread([this] {
+            for (;;) {
+                int slot = -1;
+                std::function<void()> fn;
+                {
+                    std::unique_lock<std::mutex> lk(pmtx_);
+                    pcv_.wait(lk, [&] { return pstop_ || !pqueue_.empty(); });
+                    if (pstop_ && pqueue_.empty()) return;
+                    slot = pqueue_.front().first;
+                    fn = std::move(pqueue_.front().second);
+                    pqueue_.erase(pqueue_.begin());
+                }
+                fn();
+                {
+                    std::lock_guard<std::mutex> lk(pmtx_);
+                    if (slot >= 0 && slot < 2) slot_busy_[slot] = false;
+                    --pactive_;
+                    pcv_done_.notify_all();
+                }
+            }
+        });
+    }
+    ~CopyPool() {
+        {
+            std::lock_guard<std::mutex> lk(pmtx_);
+            pstop_ = true;
+        }
+        pcv_.notify_all();
+        if (prod_.joinable()) prod_.join();
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            stop_ = true;
+        }
+        cv_work_.notify_all();
+        for (auto& t : workers_)
+            if (t.joinable()) t.join();
+    }
+    void submit_slot(int slot, std::function<void()> fn) {
+        std::lock_guard<std::mutex> lk(pmtx_);
+        slot_busy_[slot] = true;
+        ++pactive_;
+        pqueue_.emplace_back(slot, std::move(fn));
+        pcv_.notify_one();
+    }
+    void wait_slot(int slot) {
+        std::unique_lock<std::mutex> lk(pmtx_);
+        pcv_done_.wait(lk, [&] { return !slot_busy_[slot]; });
+    }
+    void wait_idle() {
+        std::unique_lock<std::mutex> lk(pmtx_);
+        pcv_done_.wait(lk, [&] { return pactive_ == 0 && pqueue_.empty(); });
+    }
+    void run(const std::vector<Job>& jobs) {
+        if (jobs.empty()) return;
+        if (jobs.size() == 1 || workers_.empty()) {
+            for (const Job& j : jobs) memcpy_nt(j.dst, j.src, (size_t) j.bytes);
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            jobs_ = jobs.data();
+            n_jobs_ = jobs.size();
+            next_.store(0, std::memory_order_relaxed);
+            active_ = (int) workers_.size();
+            ++gen_;
+        }
+        cv_work_.notify_all();
+        for (;;) {
+            const size_t j = next_.fetch_add(1, std::memory_order_relaxed);
+            if (j >= jobs.size()) break;
+            memcpy_nt(jobs[j].dst, jobs[j].src, (size_t) jobs[j].bytes);
+        }
+        std::unique_lock<std::mutex> lk(mtx_);
+        cv_done_.wait(lk, [&] { return active_ == 0; });
+    }
+
+private:
+    std::vector<std::thread> workers_;
+    std::mutex mtx_;
+    std::condition_variable cv_work_, cv_done_;
+    bool stop_ = false;
+    uint64_t gen_ = 0;
+    int active_ = 0;
+    const Job* jobs_ = nullptr;
+    size_t n_jobs_ = 0;
+    std::atomic<size_t> next_{0};
+    std::thread prod_;
+    std::mutex pmtx_;
+    std::condition_variable pcv_, pcv_done_;
+    std::vector<std::pair<int, std::function<void()>>> pqueue_;
+    bool pstop_ = false;
+    bool slot_busy_[2] = {false, false};
+    int pactive_ = 0;
+};
+
 PromptPath::PromptPath(Mistral5Model& m) : m_(m), w_(std::make_unique<Work>()) {}
 
 PromptPath::~PromptPath() {
@@ -57,6 +219,8 @@ PromptPath::~PromptPath() {
     free_all();
     for (cudaEvent_t e : {copied_[0], copied_[1], done_[0], done_[1], staged_})
         if (e) cudaEventDestroy(e);
+    for (int s = 0; s < kSbRing; ++s)
+        if (meta_done_[s]) cudaEventDestroy(meta_done_[s]);
     if (io_h_) cudaFreeHost(io_h_);
     if (blas_) cublasDestroy((cublasHandle_t) blas_);
     if (copy_) cudaStreamDestroy(copy_);
@@ -135,6 +299,11 @@ bool PromptPath::init(std::string& err) {
             err = "cannot create the prompt's events";
             return false;
         }
+    for (int s = 0; s < kSbRing; ++s)
+        if (cudaEventCreateWithFlags(&meta_done_[s], cudaEventDisableTiming) != cudaSuccess) {
+            err = "cannot create the prompt's metadata events";
+            return false;
+        }
     if (cudaHostAlloc((void**) &io_h_, (size_t) 2 * kMaxChunk * 4, cudaHostAllocDefault) != cudaSuccess) {
         io_h_ = nullptr;
         err = "cannot pin the prompt's staging";
@@ -209,12 +378,30 @@ void PromptPath::free_all() {
     if (hy_streams_h_) cudaFreeHost(hy_streams_h_);
     hy_streams_h_ = nullptr;
     hy_streams_d_ = nullptr;
+    hy_stream_tmp_ = nullptr;
+    for (int s = 0; s < 2; ++s) {
+        if (hy_bounce_h_[s]) cudaFreeHost(hy_bounce_h_[s]);
+        hy_bounce_h_[s] = nullptr;
+        if (hy_dq_src_h_[s]) cudaFreeHost(hy_dq_src_h_[s]);
+        if (hy_dq_dst_h_[s]) cudaFreeHost(hy_dq_dst_h_[s]);
+        hy_dq_src_h_[s] = nullptr;
+        hy_dq_dst_h_[s] = nullptr;
+        hy_dq_src_d_[s] = nullptr;
+        hy_dq_dst_d_[s] = nullptr;
+    }
+    copy_pool_.reset();
+    hy_q2mx_buf_ = nullptr;
+    iq4_mx_buf_bytes_ = 0;
+    hy_cache_used_ = 0;
+    hy_cache_.clear();
+    q2_mx_cap_ = 0;
+    hy_bounce_half_ = 0;
     hy_lat_ = hy_sum_lat_ = hy_rw_ = hy_mlp_h_ = sb_h_ = sb_out_ = nullptr;
     hy_ids_ = sb_tok_ = sb_dst_ = sb_iota_ = sb_blk_ = nullptr;
     hy_xq_lat_mx_ = sb_xq_h_ = sb_xq_lat_ = nullptr;
     if (bounds_h_) cudaFreeHost(bounds_h_);
     bounds_h_ = nullptr;
-    for (int s = 0; s < 2; ++s) {
+    for (int s = 0; s < kSbRing; ++s) {
         sb_bounds_d_[s] = nullptr;
         sb_up_ptrs_d_[s] = sb_dn_ptrs_d_[s] = nullptr;
         sb_slices_d_[s] = nullptr;
@@ -244,6 +431,15 @@ void PromptPath::use(int s) {
     w_->io = pass_io_[(size_t) s];
 }
 
+bool PromptPath::hybrid_mode() const {
+    if (m_.dense_iq4()) return true;
+    const core::ExpertTier* tier = m_.tier();
+    if (!tier) return false;
+    for (int l = 0; l < m_.geo().n_moe; ++l)
+        if (tier->has_per_expert_layer(l)) return true;
+    return false;
+}
+
 bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& err) {
     // the buffers' rows: the read's, in steps of kMinChunk, at most kMaxChunk
     if (!began_) fit_ = kMaxChunk;   // a fresh read tries the widest buffers again
@@ -253,9 +449,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     rows_ = want;
     const Geometry& g = m_.geo();
     core::ExpertTier* tier = m_.tier();
-    bool any_per_expert = false;
-    for (int l = 0; l < g.n_moe; ++l) any_per_expert = any_per_expert || tier->has_per_expert_layer(l);
-    if (m_.dense_iq4() || any_per_expert) return hybrid_begin(st, rows, windows, err);
+    if (hybrid_mode()) return hybrid_begin(st, rows, windows, err);
     const int NE = g.n_expert, NL = g.n_moe;
     const uint64_t slot = m_.stage_slot();
     if (cudaStreamSynchronize(st) != cudaSuccess || !m_.experts()->prompt_begin(st, err) || cudaStreamSynchronize(st) != cudaSuccess) {
@@ -551,8 +745,223 @@ mx::Product PromptPath::one(const Mx8& m, const void* act, int rows) const {
     return p;
 }
 
+void PromptPath::hybrid_cache_begin() {
+    hy_cache_used_ = 0;
+    hy_cache_.clear();
+}
+
+bool PromptPath::hybrid_cache_mx(const Mx8& m, void* stream) {
+    if (m.quant != DenseQuant::Iq4Nl || !hy_q2mx_buf_ || iq4_mx_buf_bytes_ == 0 || (m.rows % 128 != 0) ||
+        (m.K % 128 != 0))
+        return false;
+    for (const auto& kv : hy_cache_)
+        if (kv.first == m.w) return true;
+    const uint64_t bytes = (uint64_t) m.rows * (uint64_t) (m.K / 128) * kQ2MxBlockBytes;
+    const uint64_t off = align256(hy_cache_used_);
+    if (off + bytes > iq4_mx_buf_bytes_) return false;
+    dequant_iq4nl_to_mxfp8(m.w, hy_q2mx_buf_ + off, m.rows * (m.K / 128), stream);
+    hy_cache_.emplace_back(m.w, off);
+    hy_cache_used_ = off + bytes;
+    return true;
+}
+
+int PromptPath::hybrid_batch_mlp_cap(const Mx8& up, const Mx8& down, int T) const {
+    if (!hybrid_ || up.quant != DenseQuant::Iq4Nl || down.quant != DenseQuant::Iq4Nl || !hy_q2mx_buf_ ||
+        iq4_mx_buf_bytes_ == 0 || (up.rows % 128 != 0) || (up.K % 128 != 0) || (down.rows % 128 != 0) ||
+        (down.K % 128 != 0))
+        return 0;
+    const uint64_t up_mx = (uint64_t) up.rows * (uint64_t) (up.K / 128) * kQ2MxBlockBytes;
+    const uint64_t dn_mx = (uint64_t) down.rows * (uint64_t) (down.K / 128) * kQ2MxBlockBytes;
+    if (up_mx > iq4_mx_buf_bytes_ || dn_mx > iq4_mx_buf_bytes_) return 0;
+    const Geometry& g = m_.geo();
+    const uint64_t lat_bytes = (uint64_t) T * (uint64_t) g.n_latent * sizeof(float);
+    const uint64_t row_fp32 = (uint64_t) up.K * sizeof(float);
+    const uint64_t x_mx_cap = mx::act_bytes(T, g.n_latent);
+    const uint64_t h_mx_cap = mx::act_bytes(max_sb_pairs_, g.n_ff_exp);
+    int cap = 2048;
+    while (cap >= 512) {
+        const bool ok_xy = (uint64_t) cap * row_fp32 * 2 <= lat_bytes;
+        const bool ok_xmx = mx::act_bytes(cap, up.K) <= x_mx_cap;
+        const bool ok_hmx = mx::act_bytes(cap, up.rows) <= h_mx_cap;
+        if (ok_xy && ok_xmx && ok_hmx) return cap;
+        cap /= 2;
+    }
+    return 0;
+}
+
+bool PromptPath::hybrid_can_batch_mlp(const Mx8& up, const Mx8& down, int rows) const {
+    return rows > 0 && rows <= hybrid_batch_mlp_cap(up, down, hybrid_super_);
+}
+
+bool PromptPath::hybrid_can_batch_mx(const Mx8& m, int T, int rows) const {
+    if (!hybrid_ || rows <= 0 || m.quant != DenseQuant::Iq4Nl || !hy_q2mx_buf_ || iq4_mx_buf_bytes_ == 0 ||
+        (m.rows % 128 != 0) || (m.K % 128 != 0))
+        return false;
+    const uint64_t m_mx = (uint64_t) m.rows * (uint64_t) (m.K / 128) * kQ2MxBlockBytes;
+    if (m_mx > iq4_mx_buf_bytes_) return false;
+    const Geometry& g = m_.geo();
+    const uint64_t lat_bytes = (uint64_t) T * (uint64_t) g.n_latent * sizeof(float);
+    const uint64_t need_xy = (uint64_t) rows * ((uint64_t) m.K + (uint64_t) m.rows) * sizeof(float);
+    return need_xy <= lat_bytes && mx::act_bytes(rows, m.K) <= mx::act_bytes(T, g.n_latent);
+}
+
+bool PromptPath::hybrid_mx_batched(const Mx8& m, const float* x_fp32, int rows, float* y_fp32, cudaStream_t st) {
+    if (rows <= 0 || !hybrid_ || m.quant != DenseQuant::Iq4Nl || !hy_q2mx_buf_) return false;
+    const uint8_t* w_dev = nullptr;
+    for (const auto& kv : hy_cache_)
+        if (kv.first == m.w) w_dev = hy_q2mx_buf_ + kv.second;
+    if (!w_dev) {
+        hy_cache_.clear();
+        hy_cache_used_ = 0;
+        dequant_iq4nl_to_mxfp8(m.w, hy_q2mx_buf_, m.rows * (m.K / 128), st);
+        w_dev = hy_q2mx_buf_;
+    }
+    plan_rows(rows, st);
+    mx::quantize_tokens(x_fp32, rows, m.K, m.K, hy_xq_lat_mx_, st);
+    mx::Product p;
+    p.base = w_dev;
+    p.w_rows = m.rows;
+    p.w_cols = m.K;
+    p.n = 1;
+    p.act = hy_xq_lat_mx_;
+    p.act_rows = rows;
+    p.bounds = bounds1_;
+    p.blk_off = blk1_;
+    p.blocks = mx::max_blocks(rows, 1);
+    p.dst = y_fp32;
+    p.ld_dst = m.rows;
+    mx::run(p, st);
+    return true;
+}
+
+void PromptPath::bf16_tmp(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y,
+                          uint16_t* xb_buf, cudaStream_t st) {
+    bk::f32_to_bf16_bulk(x, xb_buf, (int64_t) rows * K, st);
+    const cublasHandle_t h = (cublasHandle_t) blas_;
+    cublasSetStream(h, st);
+    const uint64_t ws = blas_ws_bytes_ ? blas_ws_bytes_ : kBlasWorkspace;
+    cublasSetWorkspace(h, blas_ws_, ws);
+    const float one = 1.0f, beta = 0.0f;
+    const cublasStatus_t e = cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, (int) n_out, rows, (int) K, &one, w, CUDA_R_16BF, (int) K,
+                                          xb_buf, CUDA_R_16BF, (int) K, &beta, y, CUDA_R_32F, (int) ld_y, CUBLAS_COMPUTE_32F,
+                                          CUBLAS_GEMM_DEFAULT);
+    if (e != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("mistral5 prompt bf16_tmp: cuBLAS status " + std::to_string((int) e));
+}
+
+bool PromptPath::hybrid_mlp_batched(const Mx8& up, const Mx8& down, const float* x_fp32, int rows, float* y_fp32,
+                                    cudaStream_t st) {
+    if (rows <= 0 || !hybrid_ || up.quant != DenseQuant::Iq4Nl || down.quant != DenseQuant::Iq4Nl || !hy_q2mx_buf_)
+        return false;
+    const uint8_t* up_dev = nullptr;
+    const uint8_t* dn_dev = nullptr;
+    for (const auto& kv : hy_cache_) {
+        if (kv.first == up.w) up_dev = hy_q2mx_buf_ + kv.second;
+        if (kv.first == down.w) dn_dev = hy_q2mx_buf_ + kv.second;
+    }
+    uint8_t* tmp_up = nullptr;
+    if (!up_dev) {
+        dequant_iq4nl_to_mxfp8(up.w, hy_q2mx_buf_, up.rows * (up.K / 128), st);
+        tmp_up = hy_q2mx_buf_;
+        up_dev = tmp_up;
+    }
+    plan_rows(rows, st);
+    mx::quantize_tokens(x_fp32, rows, up.K, up.K, hy_xq_lat_mx_, st);
+    mx::Product u;
+    u.base = up_dev;
+    u.w_rows = up.rows;
+    u.w_cols = up.K;
+    u.n = 1;
+    u.act = hy_xq_lat_mx_;
+    u.act_rows = rows;
+    u.bounds = bounds1_;
+    u.blk_off = blk1_;
+    u.blocks = mx::max_blocks(rows, 1);
+    u.relu2_act = sb_xq_h_;
+    u.relu2_rows = rows;
+    u.relu2_cap = m_.geo().clamp;
+    mx::run(u, st);
+    if (!dn_dev) {
+        const uint64_t dn_mx = (uint64_t) down.rows * (uint64_t) (down.K / 128) * kQ2MxBlockBytes;
+        const uint64_t off = align256(hy_cache_used_);
+        if (off + dn_mx <= iq4_mx_buf_bytes_) {
+            dequant_iq4nl_to_mxfp8(down.w, hy_q2mx_buf_ + off, down.rows * (down.K / 128), st);
+            dn_dev = hy_q2mx_buf_ + off;
+        } else {
+            hy_cache_.clear();
+            hy_cache_used_ = 0;
+            dequant_iq4nl_to_mxfp8(down.w, hy_q2mx_buf_, down.rows * (down.K / 128), st);
+            dn_dev = hy_q2mx_buf_;
+        }
+    }
+    mx::Product d;
+    d.base = dn_dev;
+    d.w_rows = down.rows;
+    d.w_cols = down.K;
+    d.n = 1;
+    d.act = sb_xq_h_;
+    d.act_rows = rows;
+    d.bounds = bounds1_;
+    d.blk_off = blk1_;
+    d.blocks = mx::max_blocks(rows, 1);
+    d.dst = y_fp32;
+    d.ld_dst = down.rows;
+    mx::run(d, st);
+    return true;
+}
+
 void PromptPath::mx8(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st) {
     if (m.quant != DenseQuant::Mxfp8) {
+        if (m.quant == DenseQuant::Iq4Nl && hy_q2mx_buf_ && iq4_mx_buf_bytes_ > 0 && (m.rows % 128 == 0) &&
+            (m.K % 128 == 0)) {
+            for (const auto& kv : hy_cache_) {
+                if (kv.first == m.w) {
+                    plan_rows(rows, st);
+                    mx::quantize_tokens(x, rows, m.K, m.K, xq_, st);
+                    mx::Product p;
+                    p.base = hy_q2mx_buf_ + kv.second;
+                    p.w_rows = m.rows;
+                    p.w_cols = m.K;
+                    p.n = 1;
+                    p.act = xq_;
+                    p.act_rows = rows;
+                    p.bounds = bounds1_;
+                    p.blk_off = blk1_;
+                    p.blocks = mx::max_blocks(rows, 1);
+                    p.dst = y;
+                    p.ld_dst = m.rows;
+                    mx::run(p, st);
+                    return;
+                }
+            }
+            const uint64_t row_mx_bytes = (uint64_t) (m.K / 128) * kQ2MxBlockBytes;
+            const int64_t chunk_rows = (int64_t) (iq4_mx_buf_bytes_ / row_mx_bytes) / 128 * 128;
+            if (chunk_rows >= 128) {
+                hy_cache_.clear();
+                hy_cache_used_ = 0;
+                plan_rows(rows, st);
+                mx::quantize_tokens(x, rows, m.K, m.K, xq_, st);
+                const int64_t row_iq_bytes = (m.K / 32) * 18;
+                for (int64_t r0 = 0; r0 < m.rows; r0 += chunk_rows) {
+                    const int64_t cr = std::min(chunk_rows, m.rows - r0);
+                    dequant_iq4nl_to_mxfp8(m.w + (size_t) r0 * (size_t) row_iq_bytes, hy_q2mx_buf_,
+                                           cr * (m.K / 128), st);
+                    mx::Product p;
+                    p.base = hy_q2mx_buf_;
+                    p.w_rows = cr;
+                    p.w_cols = m.K;
+                    p.n = 1;
+                    p.act = xq_;
+                    p.act_rows = rows;
+                    p.bounds = bounds1_;
+                    p.blk_off = blk1_;
+                    p.blocks = mx::max_blocks(rows, 1);
+                    p.dst = y + r0;
+                    p.ld_dst = m.rows;
+                    mx::run(p, st);
+                }
+                return;
+            }
+        }
         const int t = dense_ggml_type(m.quant);
         prefill::mmq::quantize(x, nullptr, xq_, t, m.K, m.K, rows, st);
         prefill::mmq::Product p;
@@ -579,6 +988,45 @@ void PromptPath::mx8(const Mx8& m, const float* x, int rows, float* y, cudaStrea
 
 void PromptPath::mlp(const Mx8& up, const Mx8& down, const float* x, int rows, float* y, cudaStream_t st) {
     if (up.quant != DenseQuant::Mxfp8 || down.quant != DenseQuant::Mxfp8) {
+        if (up.quant == DenseQuant::Iq4Nl && down.quant == DenseQuant::Iq4Nl && hy_q2mx_buf_ && iq4_mx_buf_bytes_ > 0 &&
+            (up.rows % 128 == 0) && (up.K % 128 == 0) && (down.rows % 128 == 0) && (down.K % 128 == 0)) {
+            const uint64_t up_mx = (uint64_t) up.rows * (uint64_t) (up.K / 128) * kQ2MxBlockBytes;
+            const uint64_t dn_mx = (uint64_t) down.rows * (uint64_t) (down.K / 128) * kQ2MxBlockBytes;
+            if (up_mx <= iq4_mx_buf_bytes_ && dn_mx <= iq4_mx_buf_bytes_) {
+                plan_rows(rows, st);
+                mx::quantize_tokens(x, rows, up.K, up.K, xq_, st);
+                dequant_iq4nl_to_mxfp8(up.w, hy_q2mx_buf_, up.rows * (up.K / 128), st);
+                mx::Product u;
+                u.base = hy_q2mx_buf_;
+                u.w_rows = up.rows;
+                u.w_cols = up.K;
+                u.n = 1;
+                u.act = xq_;
+                u.act_rows = rows;
+                u.bounds = bounds1_;
+                u.blk_off = blk1_;
+                u.blocks = mx::max_blocks(rows, 1);
+                u.relu2_act = eb_.xq_h;
+                u.relu2_rows = rows;
+                u.relu2_cap = m_.geo().clamp;
+                mx::run(u, st);
+                dequant_iq4nl_to_mxfp8(down.w, hy_q2mx_buf_, down.rows * (down.K / 128), st);
+                mx::Product d;
+                d.base = hy_q2mx_buf_;
+                d.w_rows = down.rows;
+                d.w_cols = down.K;
+                d.n = 1;
+                d.act = eb_.xq_h;
+                d.act_rows = rows;
+                d.bounds = bounds1_;
+                d.blk_off = blk1_;
+                d.blocks = mx::max_blocks(rows, 1);
+                d.dst = y;
+                d.ld_dst = down.rows;
+                mx::run(d, st);
+                return;
+            }
+        }
         const int dt = dense_ggml_type(down.quant);
         if (dt < 0) throw std::runtime_error("mistral5 prompt mlp: unsupported mixed dense quant");
         float* h_tmp = hy_mlp_h_ ? hy_mlp_h_ : w_->conv;
@@ -703,19 +1151,52 @@ void PromptPath::experts(int l, const int32_t* ids, int rows, float* out, cudaSt
 }
 
 void PromptPath::hybrid_load_streams(int r0, int n, float* dst, cudaStream_t st) const {
-    const size_t row_floats = (size_t) kStreams * m_.geo().n_embd;
-    cudaMemcpyAsync(dst, hy_streams_h_ + (size_t) r0 * row_floats, (size_t) n * row_floats * sizeof(float),
-                    cudaMemcpyHostToDevice, st);
+    const size_t row_elems = (size_t) kStreams * m_.geo().n_embd;
+    const int64_t count = (int64_t) n * (int64_t) row_elems;
+    if (hy_streams_d_) {
+        bf16_to_f32(hy_streams_d_ + (size_t) r0 * row_elems, dst, count, st);
+    } else {
+        cudaMemcpyAsync(hy_stream_tmp_, hy_streams_h_ + (size_t) r0 * row_elems, (size_t) count * sizeof(uint16_t),
+                        cudaMemcpyHostToDevice, st);
+        bf16_to_f32(hy_stream_tmp_, dst, count, st);
+    }
 }
 
 void PromptPath::hybrid_store_streams(int r0, int n, const float* src, cudaStream_t st) const {
-    const size_t row_floats = (size_t) kStreams * m_.geo().n_embd;
-    cudaMemcpyAsync(hy_streams_h_ + (size_t) r0 * row_floats, src, (size_t) n * row_floats * sizeof(float),
-                    cudaMemcpyDeviceToHost, st);
+    const size_t row_elems = (size_t) kStreams * m_.geo().n_embd;
+    const int64_t count = (int64_t) n * (int64_t) row_elems;
+    if (hy_streams_d_) {
+        f32_to_bf16(src, hy_streams_d_ + (size_t) r0 * row_elems, count, st);
+    } else {
+        f32_to_bf16(src, hy_stream_tmp_, count, st);
+        cudaMemcpyAsync(hy_streams_h_ + (size_t) r0 * row_elems, hy_stream_tmp_, (size_t) count * sizeof(uint16_t),
+                        cudaMemcpyDeviceToHost, st);
+    }
+}
+
+void PromptPath::hybrid_prof_log(int T, double total_ms) const {
+    if (!hy_prof_.on) return;
+    const double ram_tot = hy_prof_.ram_copy_wait_ms + hy_prof_.ram_mmq_ms;
+    const double c_tot = hy_prof_.c_mixer_ms + hy_prof_.c_shared_ms + hy_prof_.c_latup_ms;
+    basalt::log::info("basalt mistral5",
+                      "hybrid prof (T=%d, %.1f ms, %.1f tok/s): non_moe=%.1fms A=%.1fms sort=%.1fms "
+                      "vram=%.1fms(%llu) ram=%.1fms[wait=%.1f,dq=%.1f,mmq=%.1f](%llu cp/%llu bt, %.2f GiB, %.1f GB/s) "
+                      "C=%.1fms[gdp=%.1f(g=%.1f,s=%.1f),sdsa=%.1f(g=%.1f,a=%.1f),sh=%.1f,lu=%.1f]",
+                      T, total_ms, total_ms > 0 ? (double) T / (total_ms / 1000.0) : 0.0,
+                      hy_prof_.non_moe_ms, hy_prof_.phase_a_ms, hy_prof_.sort_ms,
+                      hy_prof_.vram_ms, (unsigned long long) hy_prof_.vram_batches,
+                      ram_tot, hy_prof_.ram_copy_wait_ms, hy_prof_.ram_dq_ms, hy_prof_.ram_mmq_ms,
+                      (unsigned long long) hy_prof_.ram_copies, (unsigned long long) hy_prof_.ram_batches,
+                      (double) hy_prof_.ram_bytes / (double) (1ull << 30),
+                      ram_tot > 0 ? (double) hy_prof_.ram_bytes / (ram_tot * 1e6) : 0.0,
+                      c_tot, hy_prof_.c_gdp_ms, hy_prof_.c_gdp_gemm_ms, hy_prof_.c_gdp_scan_ms,
+                      hy_prof_.c_sdsa_ms, hy_prof_.c_sdsa_gemm_ms, hy_prof_.c_sdsa_attn_ms,
+                      hy_prof_.c_shared_ms, hy_prof_.c_latup_ms);
 }
 
 cudaError_t PromptPath::hybrid_alloc(int super_T, int micro_R, bool gpu_streams, int max_sb_pairs, uint64_t staging_half,
-                                     int64_t score_cap, uint64_t blas_ws_bytes, int64_t max_mlp_rows, bool has_iq4) {
+                                     int64_t score_cap, uint64_t blas_ws_bytes, int64_t max_mlp_rows, bool has_iq4,
+                                     int q2_mx_cap, bool need_mmq_experts, bool need_mlp_h) {
     namespace mmq = prefill::mmq;
     const Geometry& g = m_.geo();
     const int64_t E = g.n_embd, LT = g.n_latent, F = g.n_ff_exp, NE = g.n_expert, K = g.n_used;
@@ -738,24 +1219,37 @@ cudaError_t PromptPath::hybrid_alloc(int super_T, int micro_R, bool gpu_streams,
     xb_ = (uint16_t*) a((size_t) micro_R * E * 2);
     blas_ws_bytes_ = blas_ws_bytes;
     blas_ws_ = a(blas_ws_bytes);
-    if (has_iq4 && max_mlp_rows > g.gdp.conv_cols())
+    if (need_mlp_h && max_mlp_rows > g.gdp.conv_cols())
         hy_mlp_h_ = (float*) a((size_t) micro_R * max_mlp_rows * sizeof(float));
     if (gpu_streams)
-        hy_streams_d_ = (float*) a((size_t) super_T * kStreams * E * sizeof(float));
+        hy_streams_d_ = (uint16_t*) a((size_t) super_T * kStreams * E * sizeof(uint16_t));
+    else
+        hy_stream_tmp_ = (uint16_t*) a((size_t) micro_R * kStreams * E * sizeof(uint16_t));
+    q2_mx_cap_ = q2_mx_cap;
+    const uint64_t q2mx_mat_bytes = (uint64_t) LT * F / 128 * kQ2MxBlockBytes;
+    const uint64_t q2mx_exp_bytes = 2 * q2mx_mat_bytes;
+    if (q2_mx_cap > 0) {
+        hy_q2mx_buf_ = (uint8_t*) a((size_t) q2_mx_cap * q2mx_exp_bytes + 4096);
+        for (int s = 0; s < 2; ++s) {
+            hy_dq_src_d_[s] = (const uint8_t**) a((size_t) 2 * q2_mx_cap * sizeof(void*));
+            hy_dq_dst_d_[s] = (uint8_t**) a((size_t) 2 * q2_mx_cap * sizeof(void*));
+        }
+    }
     hy_lat_ = (float*) a((size_t) super_T * LT * sizeof(float));
     hy_sum_lat_ = (float*) a((size_t) super_T * LT * sizeof(float));
     hy_ids_ = (int32_t*) a((size_t) P_T * sizeof(int32_t));
     hy_rw_ = (float*) a((size_t) P_T * sizeof(float));
     hy_xq_lat_mx_ = a(mx::act_bytes(super_T, LT));
-    sb_h_ = (float*) a((size_t) max_sb_pairs * F * sizeof(float));
+    if (need_mmq_experts) sb_h_ = (float*) a((size_t) max_sb_pairs * F * sizeof(float));
     sb_out_ = (float*) a((size_t) max_sb_pairs * LT * sizeof(float));
-    sb_xq_h_ = a(std::max(mx::act_bytes(max_sb_pairs, F), mmq::q8_bytes(max_sb_pairs, F)));
-    sb_xq_lat_ = a(mmq::q8_bytes(max_sb_pairs, LT));
+    sb_xq_h_ = a(need_mmq_experts ? std::max(mx::act_bytes(max_sb_pairs, F), mmq::q8_bytes(max_sb_pairs, F))
+                                  : mx::act_bytes(max_sb_pairs, F));
+    if (need_mmq_experts) sb_xq_lat_ = a(mmq::q8_bytes(max_sb_pairs, LT));
     sb_tok_ = (int32_t*) a((size_t) max_sb_pairs * sizeof(int32_t));
     sb_dst_ = (int32_t*) a((size_t) max_sb_pairs * sizeof(int32_t));
     sb_iota_ = (int32_t*) a((size_t) max_sb_pairs * sizeof(int32_t));
     sb_blk_ = (int32_t*) a((size_t) (NE + 1) * sizeof(int32_t));
-    for (int s = 0; s < 2; ++s) {
+    for (int s = 0; s < kSbRing; ++s) {
         sb_bounds_d_[s] = (int32_t*) a((size_t) (NE + 1) * sizeof(int32_t));
         sb_up_ptrs_d_[s] = (const void**) a((size_t) NE * sizeof(void*));
         sb_dn_ptrs_d_[s] = (const void**) a((size_t) NE * sizeof(void*));
@@ -766,25 +1260,47 @@ cudaError_t PromptPath::hybrid_alloc(int super_T, int micro_R, bool gpu_streams,
         return status == cudaSuccess ? cudaErrorUnknown : status;
     }
     if (!gpu_streams) {
-        const cudaError_t hs = cudaHostAlloc((void**) &hy_streams_h_, (size_t) super_T * kStreams * E * sizeof(float),
+        const cudaError_t hs = cudaHostAlloc((void**) &hy_streams_h_, (size_t) super_T * kStreams * E * sizeof(uint16_t),
                                              cudaHostAllocDefault);
         if (hs != cudaSuccess) return hs;
     }
     if (cudaHostAlloc((void**) &bounds_h_, (size_t) (NE + 1) * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess)
         return cudaErrorMemoryAllocation;
-    for (int s = 0; s < 2; ++s) {
+    for (int s = 0; s < kSbRing; ++s) {
         if (cudaHostAlloc((void**) &sb_bounds_h_[s], (size_t) (NE + 1) * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess ||
             cudaHostAlloc((void**) &sb_up_ptrs_h_[s], (size_t) NE * sizeof(void*), cudaHostAllocDefault) != cudaSuccess ||
             cudaHostAlloc((void**) &sb_dn_ptrs_h_[s], (size_t) NE * sizeof(void*), cudaHostAllocDefault) != cudaSuccess ||
             cudaHostAlloc((void**) &sb_slices_h_[s], (size_t) NE * sizeof(PairSlice), cudaHostAllocDefault) != cudaSuccess)
             return cudaErrorMemoryAllocation;
     }
+    if (q2_mx_cap > 0) {
+        for (int s = 0; s < 2; ++s) {
+            if (cudaHostAlloc((void**) &hy_dq_src_h_[s], (size_t) 2 * q2_mx_cap * sizeof(void*), cudaHostAllocDefault) != cudaSuccess ||
+                cudaHostAlloc((void**) &hy_dq_dst_h_[s], (size_t) 2 * q2_mx_cap * sizeof(void*), cudaHostAllocDefault) != cudaSuccess)
+                return cudaErrorMemoryAllocation;
+        }
+    }
     const size_t stg_bytes = (size_t) 2 * staging_half + 4096;
     cudaError_t status = cudaMalloc((void**) &staging_, stg_bytes);
     if (status == cudaSuccess) status = cudaMemsetAsync(staging_, 0, stg_bytes, copy_);
+    if (status == cudaSuccess && q2_mx_cap > 0)
+        status = cudaMemsetAsync(hy_q2mx_buf_, 0, (size_t) q2_mx_cap * q2mx_exp_bytes + 4096, copy_);
     if (status == cudaSuccess) mmq::iota(sb_iota_, max_sb_pairs, copy_);
     if (status == cudaSuccess) status = cudaStreamSynchronize(copy_);
     if (status != cudaSuccess) return status;
+    // Try to allocate a 2-slot pinned host bounce buffer for pageable RAM layers so PCIe 5.0 DMA runs unblocked.
+    for (uint64_t try_b : {std::min<uint64_t>(staging_half, 64 * kMiB), 32 * kMiB}) {
+        if (cudaHostAlloc((void**) &hy_bounce_h_[0], (size_t) try_b, cudaHostAllocDefault) == cudaSuccess) {
+            if (cudaHostAlloc((void**) &hy_bounce_h_[1], (size_t) try_b, cudaHostAllocDefault) == cudaSuccess) {
+                hy_bounce_half_ = try_b;
+                break;
+            }
+            cudaFreeHost(hy_bounce_h_[0]);
+            hy_bounce_h_[0] = nullptr;
+        }
+        cudaGetLastError();
+    }
+    if (hy_bounce_h_[0]) copy_pool_ = std::make_unique<CopyPool>(5);
     plan_rows_ = 0;
     return cudaSuccess;
 }
@@ -795,7 +1311,7 @@ bool PromptPath::hybrid_begin(cudaStream_t st, int rows, bool& windows, std::str
     core::ExpertTier* tier = m_.tier();
     const int NL = g.n_moe, NE = g.n_expert, LT = g.n_latent, F = g.n_ff_exp, E = g.n_embd, K = g.n_used;
     const int micro_R = 256;
-    if (!began_) hybrid_fit_ = kMaxChunk;
+    if (!began_) hybrid_fit_ = kMaxHybridChunk;
     const int want_T = std::min(hybrid_fit_, std::max(micro_R, (rows + micro_R - 1) / micro_R * micro_R));
     if (began_ && hybrid_ && hybrid_super_ >= want_T) return true;
     if (began_ && !end(st, err)) return false;
@@ -889,8 +1405,21 @@ bool PromptPath::hybrid_begin(cudaStream_t st, int rows, bool& windows, std::str
 
     // Estimate device bytes for a candidate configuration (matches hybrid_alloc + 16 MiB granule margin).
     const int64_t wide = std::max<int64_t>({(int64_t) g.n_head * g.head_dim, 2 * E, has_iq4 ? max_mlp_rows : (int64_t) 0});
+    const uint64_t q2mx_mat_bytes = (uint64_t) LT * F / 128 * kQ2MxBlockBytes;
+    const uint64_t q2mx_exp_bytes = 2 * q2mx_mat_bytes;
+    const bool has_non_q2_cold = [&] {
+        for (int t : exp_types_up)
+            if (t != kTypeQ2K) return true;
+        for (int t : exp_types_dn)
+            if (t != kTypeQ2K) return true;
+        return false;
+    }();
+    const bool want_iq4_mx = !std::getenv("BASALT_HYBRID_IQ4_MMQ") && dense_types.count(kTypeIq4Nl) &&
+                             dense_types.size() == 1 && (E % 128 == 0);
     const auto est_bytes = [&](int super_T, bool gpu_streams, int max_sb_pairs, uint64_t stg_half, int64_t sc_cap,
-                               uint64_t blas_ws) -> uint64_t {
+                               uint64_t blas_ws, int q2_mx_cap) -> uint64_t {
+        const bool need_mmq_exp = has_non_q2_cold || q2_mx_cap == 0;
+        const bool need_mlp_h = has_iq4 && !(want_iq4_mx && q2_mx_cap > 0);
         Work tmp;
         uint64_t sum = 0;
         work_layout(tmp, g, micro_R, m_.context(), nullptr, &sum, sc_cap);
@@ -898,49 +1427,77 @@ bool PromptPath::hybrid_begin(cudaStream_t st, int rows, bool& windows, std::str
         const int64_t P_T = (int64_t) super_T * K;
         sum += bk::moe_sort_scratch((int) P_T, NE) + (uint64_t) (NE + 1) * 4 * 2 + (uint64_t) P_T * 4 * 3;
         sum += (uint64_t) micro_R * E * 2 + blas_ws;
-        if (has_iq4 && max_mlp_rows > g.gdp.conv_cols())
+        if (need_mlp_h && max_mlp_rows > g.gdp.conv_cols())
             sum += (uint64_t) micro_R * max_mlp_rows * sizeof(float);
-        if (gpu_streams) sum += (uint64_t) super_T * kStreams * E * sizeof(float);
+        if (gpu_streams) sum += (uint64_t) super_T * kStreams * E * sizeof(uint16_t);
+        else sum += (uint64_t) micro_R * kStreams * E * sizeof(uint16_t);
+        if (q2_mx_cap > 0)
+            sum += (uint64_t) q2_mx_cap * q2mx_exp_bytes + 4096 + (uint64_t) q2_mx_cap * 2 * 2 * 2 * sizeof(void*);
         sum += (uint64_t) super_T * LT * sizeof(float) * 2 + (uint64_t) P_T * 8 + mx::act_bytes(super_T, LT);
-        sum += (uint64_t) max_sb_pairs * (F + LT) * sizeof(float);
-        sum += std::max(mx::act_bytes(max_sb_pairs, F), mmq::q8_bytes(max_sb_pairs, F)) + mmq::q8_bytes(max_sb_pairs, LT);
-        sum += (uint64_t) max_sb_pairs * 12 + (uint64_t) (NE + 1) * 32;
+        if (need_mmq_exp) sum += (uint64_t) max_sb_pairs * F * sizeof(float);
+        sum += (uint64_t) max_sb_pairs * LT * sizeof(float);
+        sum += (need_mmq_exp ? std::max(mx::act_bytes(max_sb_pairs, F), mmq::q8_bytes(max_sb_pairs, F))
+                             : mx::act_bytes(max_sb_pairs, F)) +
+               (need_mmq_exp ? mmq::q8_bytes(max_sb_pairs, LT) : 0);
+        sum += (uint64_t) max_sb_pairs * 12 + (uint64_t) (NE + 1) * 4 * (kSbRing + 1) +
+               (uint64_t) NE * (2 * sizeof(void*) + sizeof(PairSlice)) * kSbRing;
         sum += 2 * stg_half + 4096 + 16 * kMiB;
         return sum;
     };
 
     const uint64_t min_stg = std::max<uint64_t>(align256(max_single_expert), 16 * kMiB);
+    const bool use_q2_mx = !std::getenv("BASALT_HYBRID_Q2_MMQ") && (LT % 256 == 0) && (F % 256 == 0) &&
+                           exp_types_up.count(kTypeQ2K) && exp_types_dn.count(kTypeQ2K);
+    const int q2_caps_mx[] = {16, 12, 8, 0};
+    const int q2_caps_off[] = {0};
+    const int* q2_caps = use_q2_mx ? q2_caps_mx : q2_caps_off;
+    const int n_q2_caps = use_q2_mx ? 4 : 1;
     struct Choice {
         bool valid = false, gpu_streams = false;
-        int super_T = 0, max_sb_pairs = 0;
+        int super_T = 0, max_sb_pairs = 0, q2_mx_cap = 0;
         uint64_t stg_half = 0, blas_ws = 0, est = 0;
         int64_t score_cap = 0;
         double cost = 1e30;
     } best;
     const uint64_t blas_ws = avail >= 512 * kMiB ? kBlasWorkspace : (8 * kMiB);
     // Search all score_cap values together so tight VRAM shrinks scratch/staging to unlock larger super_T
-    // (each doubling of T halves full PCIe sweeps of RAM experts).
+    // (each doubling of T halves full PCIe sweeps of RAM experts). Streams are BF16 on GPU (~18 KiB/tok).
     const int64_t score_caps[] = {1ll << 22, 1ll << 21, 1ll << 20};
-    const int ts[] = {16384, 8192, 4096, 2048, 1024, 512, 256};
+    const int ts[] = {32768, 16384, 8192, 4096, 2048, 1024, 512, 256};
     const std::pair<int, uint64_t> sbs[] = {
-        {2048, 128 * kMiB}, {2048, 64 * kMiB}, {1024, 64 * kMiB}, {1024, 48 * kMiB},
-        {1024, 32 * kMiB},  {512, 48 * kMiB},  {512, 32 * kMiB},  {512, 16 * kMiB},
-        {256, 16 * kMiB},
+        {4096, 64 * kMiB}, {4096, 48 * kMiB}, {4096, 32 * kMiB},
+        {2048, 64 * kMiB}, {2048, 48 * kMiB}, {2048, 32 * kMiB},
+        {1024, 64 * kMiB}, {1024, 48 * kMiB}, {1024, 32 * kMiB},
+        {512, 48 * kMiB},  {512, 32 * kMiB},  {512, 16 * kMiB},  {256, 16 * kMiB},
     };
     for (int64_t sc : score_caps) {
         for (int cand_T : ts) {
             const int T = std::min(want_T, cand_T);
             if (T < micro_R) continue;
             for (bool gs : {true, false}) {
-                for (const auto& sb : sbs) {
-                    const uint64_t stg = std::max(sb.second, min_stg);
-                    const uint64_t need = est_bytes(T, gs, sb.first, stg, sc, blas_ws);
-                    if (need > avail) continue;
-                    const double stream_pcie = gs ? 0.0 : (double) (2 * non_moe_blocks + 3 * NL) * kStreams * E * 4.0;
-                    // Prefer larger staging, sub-batch pairs, and score_cap when PCIe cost ties.
-                    const double tie = -1e-3 * (double) (sb.first + (int) (stg >> 20) + (int) ((sc * 4) >> 20));
-                    const double cost = (double) cold_bytes / (double) T + stream_pcie + tie;
-                    if (!best.valid || cost < best.cost) best = {true, gs, T, sb.first, stg, blas_ws, need, sc, cost};
+                for (int qi = 0; qi < n_q2_caps; ++qi) {
+                    const int qc = q2_caps[qi];
+                    for (const auto& sb : sbs) {
+                        const uint64_t stg = std::max(sb.second, min_stg);
+                        const uint64_t need = est_bytes(T, gs, sb.first, stg, sc, blas_ws, qc);
+                        if (need > avail) continue;
+                        const double stream_pcie = gs ? 0.0 : (double) (2 * non_moe_blocks + 3 * NL) * kStreams * E * 2.0;
+                        // Strongly prefer Q2_K on FP8 tensor cores (qc > 0), wide sub-batches (>= 2048),
+                        // and enough buffer (>= gdp.in + gdp.out) to cache dense IQ4_NL once per layer.
+                        const uint64_t gdp_need =
+                            ((uint64_t) g.gdp.conv_cols() + g.gdp.out_cols()) * (uint64_t) (E / 128) * kQ2MxBlockBytes +
+                            align256((uint64_t) E * (uint64_t) (g.gdp.out_cols() / 128) * kQ2MxBlockBytes);
+                        const double mmq_pen = (use_q2_mx && qc == 0) ? 2.0 * (double) cold_bytes / (double) T : 0.0;
+                        const double gdp_pen = (want_iq4_mx && qc > 0 && (uint64_t) qc * q2mx_exp_bytes < gdp_need)
+                                                   ? 1.5 * (double) cold_bytes / (double) T
+                                                   : 0.0;
+                        const double sb_pen = sb.first < 2048 ? 0.8 * (double) cold_bytes / (double) T : 0.0;
+                        const double q2_bonus = qc > 0 ? -0.35 * (double) cold_bytes / (double) T - 1e-1 * (double) qc : 0.0;
+                        const double tie = mmq_pen + gdp_pen + sb_pen + q2_bonus - 1e-2 * (double) (sb.first) -
+                                           1e-3 * (double) ((int) (stg >> 20) + (int) (sc >> 20));
+                        const double cost = (double) cold_bytes / (double) T + stream_pcie + tie;
+                        if (!best.valid || cost < best.cost) best = {true, gs, T, sb.first, qc, stg, blas_ws, need, sc, cost};
+                    }
                 }
             }
         }
@@ -952,8 +1509,11 @@ bool PromptPath::hybrid_begin(cudaStream_t st, int rows, bool& windows, std::str
         return fallback("insufficient free VRAM");
     }
 
+    const bool best_mmq_exp = has_non_q2_cold || best.q2_mx_cap == 0;
+    const bool best_iq4_mx = want_iq4_mx && best.q2_mx_cap > 0;
     cudaError_t status = hybrid_alloc(best.super_T, micro_R, best.gpu_streams, best.max_sb_pairs, best.stg_half,
-                                      best.score_cap, best.blas_ws, max_mlp_rows, has_iq4);
+                                      best.score_cap, best.blas_ws, max_mlp_rows, has_iq4, best.q2_mx_cap,
+                                      best_mmq_exp, has_iq4 && !best_iq4_mx);
     if (status != cudaSuccess) {
         cudaGetLastError();
         if (status == cudaErrorMemoryAllocation) return fallback("CUDA allocation failed");
@@ -961,11 +1521,15 @@ bool PromptPath::hybrid_begin(cudaStream_t st, int rows, bool& windows, std::str
         err = std::string("cannot prepare hybrid prompt buffers: ") + cudaGetErrorString(status);
         return false;
     }
+    iq4_mx_buf_bytes_ = best_iq4_mx ? (uint64_t) best.q2_mx_cap * q2mx_exp_bytes : 0;
 
     mmq_ = std::make_unique<mmq::Context>();
-    for (int t : dense_types) mmq::load(t, E, false);
-    for (int t : exp_types_up) mmq::load(t, F, true);
-    for (int t : exp_types_dn) mmq::load(t, LT, true);
+    for (int t : dense_types)
+        if (!(best_iq4_mx && t == kTypeIq4Nl)) mmq::load(t, E, false);
+    for (int t : exp_types_up)
+        if (!(best.q2_mx_cap > 0 && t == kTypeQ2K)) mmq::load(t, F, true);
+    for (int t : exp_types_dn)
+        if (!(best.q2_mx_cap > 0 && t == kTypeQ2K)) mmq::load(t, LT, true);
 
     hybrid_ = true;
     began_ = true;
@@ -975,18 +1539,21 @@ bool PromptPath::hybrid_begin(cudaStream_t st, int rows, bool& windows, std::str
     staging_half_ = best.stg_half;
     held_hybrid_ = best.est;
     basalt::log::info("basalt mistral5",
-                      "hybrid prompt path: T=%d R=%d streams=%s staging=2x%lluMiB sb_pairs=%d score=%.0fMiB "
-                      "(est %.0f MiB / %llu MiB free)",
-                      best.super_T, micro_R, best.gpu_streams ? "GPU" : "pinned",
-                      (unsigned long long) (best.stg_half >> 20), best.max_sb_pairs,
-                      (double) (best.score_cap * 4) / (double) kMiB, (double) best.est / (double) kMiB,
-                      (unsigned long long) (free_b >> 20));
+                      "hybrid prompt path: T=%d R=%d streams=%s staging=2x%lluMiB sb_pairs=%d q2mx=%d iq4mx=%d score=%.0fMiB "
+                      "(est %.0f MiB / %llu MiB free; max_mlp=%lld gdp_in=%lld n_nonmoe=%d)",
+                      best.super_T, micro_R, best.gpu_streams ? "GPU-bf16" : "pinned-bf16",
+                      (unsigned long long) (best.stg_half >> 20), best.max_sb_pairs, best.q2_mx_cap,
+                      best_iq4_mx ? 1 : 0, (double) (best.score_cap * 4) / (double) kMiB,
+                      (double) best.est / (double) kMiB, (unsigned long long) (free_b >> 20),
+                      (long long) max_mlp_rows, (long long) g.gdp.conv_cols() + g.gdp.out_cols(), non_moe_blocks);
     return true;
 }
 
 void PromptPath::hybrid_experts(int l, const float* lat, const int32_t* ids, const float* rw, int T, float* sum_lat,
                                 cudaStream_t st) {
     namespace mmq = prefill::mmq;
+    using clk = std::chrono::steady_clock;
+    const auto t_sort0 = hy_prof_.on ? clk::now() : clk::time_point{};
     const Geometry& g = m_.geo();
     core::ExpertTier* tier = m_.tier();
     const int NE = g.n_expert, LT = g.n_latent, F = g.n_ff_exp, K = g.n_used;
@@ -995,9 +1562,14 @@ void PromptPath::hybrid_experts(int l, const float* lat, const int32_t* ids, con
     cudaMemcpyAsync(bounds_h_, eb_.bounds, (size_t) (NE + 1) * sizeof(int32_t), cudaMemcpyDeviceToHost, st);
     cudaMemsetAsync(sum_lat, 0, (size_t) T * LT * sizeof(float), st);
     if (cudaStreamSynchronize(st) != cudaSuccess) throw std::runtime_error("mistral5 hybrid moe_sort sync failed");
+    if (hy_prof_.on) hy_prof_.sort_ms += std::chrono::duration<double, std::milli>(clk::now() - t_sort0).count();
+
+    const uint64_t q2mx_mat_bytes = (uint64_t) LT * F / 128 * kQ2MxBlockBytes;
+    const uint64_t q2mx_exp_bytes = 2 * q2mx_mat_bytes;
 
     struct Item {
         int32_t src_off = 0, len = 0;
+        int q2mx_slot = -1;
         const uint8_t* dev = nullptr;
         const uint8_t* host = nullptr;
         uint64_t bytes = 0, down_off = 0, stage_off = 0;
@@ -1005,7 +1577,7 @@ void PromptPath::hybrid_experts(int l, const float* lat, const int32_t* ids, con
     };
     struct Batch {
         int ut = 0, dt = 0;
-        bool on_vram = false;
+        bool on_vram = false, is_q2mx = false;
         int pair_cnt = 0, max_cnt = 0;
         std::vector<Item> items;
     };
@@ -1018,7 +1590,9 @@ void PromptPath::hybrid_experts(int l, const float* lat, const int32_t* ids, con
         const ExpertMeta& em = hy_meta_[(size_t) l][(size_t) e];
         if (em.bytes == 0) continue;
         const core::ExpertTier::Source src = tier->locate(l, e);
-        if (em.gu_type == kTypeMxfp4 && em.d_type == kTypeMxfp4) any_mx = true;
+        if ((em.gu_type == kTypeMxfp4 && em.d_type == kTypeMxfp4) ||
+            (q2_mx_cap_ > 0 && em.gu_type == kTypeQ2K && em.d_type == kTypeQ2K))
+            any_mx = true;
         Item it;
         it.src_off = b0;
         it.len = b1 - b0;
@@ -1037,99 +1611,181 @@ void PromptPath::hybrid_experts(int l, const float* lat, const int32_t* ids, con
 
     if (any_mx) mx::quantize_tokens(lat, T, LT, LT, hy_xq_lat_mx_, st);
 
-    const auto pack_batches = [&](const std::map<std::pair<int, int>, std::vector<Item>>& groups, bool on_vram,
-                                  std::vector<Batch>& out) {
-        for (const auto& kv : groups) {
-            const int ut = kv.first.first, dt = kv.first.second;
-            Batch cur;
-            cur.ut = ut;
-            cur.dt = dt;
-            cur.on_vram = on_vram;
-            uint64_t used_b = 0;
-            for (const Item& src_it : kv.second) {
-                for (int32_t off = 0; off < src_it.len; off += max_sb_pairs_) {
-                    Item part = src_it;
-                    part.src_off = src_it.src_off + off;
-                    part.len = std::min(max_sb_pairs_, src_it.len - off);
-                    const uint64_t need_b = on_vram ? 0 : align256(part.bytes);
-                    if (!cur.items.empty() &&
-                        (cur.pair_cnt + part.len > max_sb_pairs_ || (!on_vram && used_b + need_b > staging_half_))) {
-                        out.push_back(std::move(cur));
-                        cur = Batch{};
-                        cur.ut = ut;
-                        cur.dt = dt;
-                        cur.on_vram = on_vram;
-                        used_b = 0;
-                    }
-                    part.stage_off = used_b;
-                    used_b += need_b;
-                    cur.pair_cnt += part.len;
-                    cur.max_cnt = std::max(cur.max_cnt, part.len);
-                    cur.items.push_back(part);
+    const auto pack_subbatches = [&](int ut, int dt, bool on_vram, bool is_q2mx, const std::vector<Item>& src_items,
+                                     std::vector<Batch>& out) {
+        Batch cur;
+        cur.ut = ut;
+        cur.dt = dt;
+        cur.on_vram = on_vram;
+        cur.is_q2mx = is_q2mx;
+        for (const Item& src_it : src_items) {
+            for (int32_t off = 0; off < src_it.len; off += max_sb_pairs_) {
+                Item part = src_it;
+                part.src_off = src_it.src_off + off;
+                part.len = std::min(max_sb_pairs_, src_it.len - off);
+                if (!cur.items.empty() && cur.pair_cnt + part.len > max_sb_pairs_) {
+                    out.push_back(std::move(cur));
+                    cur = Batch{};
+                    cur.ut = ut;
+                    cur.dt = dt;
+                    cur.on_vram = on_vram;
+                    cur.is_q2mx = is_q2mx;
                 }
+                cur.pair_cnt += part.len;
+                cur.max_cnt = std::max(cur.max_cnt, part.len);
+                cur.items.push_back(part);
             }
-            if (!cur.items.empty()) out.push_back(std::move(cur));
         }
+        if (!cur.items.empty()) out.push_back(std::move(cur));
     };
 
-    std::vector<Batch> vram_plan, ram_plan;
-    pack_batches(vram_groups, true, vram_plan);
-    pack_batches(ram_groups, false, ram_plan);
+    // Pack VRAM homes purely by pair count (no copy needed).
+    std::vector<Batch> vram_plan;
+    for (const auto& kv : vram_groups) pack_subbatches(kv.first.first, kv.first.second, true, false, kv.second, vram_plan);
+
+    // Pack RAM experts into whole-expert StageChunks so every expert crosses PCIe EXACTLY ONCE regardless of max_sb_pairs.
+    struct StageChunk {
+        std::vector<Item> copies;
+        std::vector<Batch> batches;
+        bool has_pageable = false;
+        bool is_q2mx = false;
+    };
+    std::vector<StageChunk> ram_chunks;
+    for (const auto& kv : ram_groups) {
+        const int ut = kv.first.first, dt = kv.first.second;
+        const bool is_q2mx = q2_mx_cap_ > 0 && ut == kTypeQ2K && dt == kTypeQ2K;
+        StageChunk sc;
+        sc.is_q2mx = is_q2mx;
+        uint64_t used_b = 0, used_page = 0;
+        for (const Item& src_it : kv.second) {
+            const uint64_t need_b = align256(src_it.bytes);
+            const bool over_stg = used_b + need_b > staging_half_;
+            const bool over_q2 = is_q2mx && (int) sc.copies.size() >= q2_mx_cap_;
+            const bool over_page = !src_it.batch && hy_bounce_half_ > 0 && used_page + need_b > hy_bounce_half_;
+            if (!sc.copies.empty() && (over_stg || over_q2 || over_page)) {
+                pack_subbatches(ut, dt, false, sc.is_q2mx, sc.copies, sc.batches);
+                ram_chunks.push_back(std::move(sc));
+                sc = StageChunk{};
+                sc.is_q2mx = is_q2mx;
+                used_b = 0;
+                used_page = 0;
+            }
+            Item cp = src_it;
+            cp.stage_off = used_b;
+            if (is_q2mx) cp.q2mx_slot = (int) sc.copies.size();
+            used_b += need_b;
+            if (!cp.batch) {
+                sc.has_pageable = true;
+                used_page += need_b;
+            }
+            sc.copies.push_back(cp);
+        }
+        if (!sc.copies.empty()) {
+            pack_subbatches(ut, dt, false, sc.is_q2mx, sc.copies, sc.batches);
+            ram_chunks.push_back(std::move(sc));
+        }
+    }
 
     cudaEventRecord(done_[0], st);
     cudaEventRecord(done_[1], st);
 
+    std::vector<CopyPool::Job> copy_jobs;
     const auto issue_copy = [&](size_t idx) {
         const int slot = (int) (idx & 1);
-        const Batch& bt = ram_plan[idx];
+        const StageChunk& sc = ram_chunks[idx];
         cudaStreamWaitEvent(copy_, done_[slot], 0);
         uint8_t* dst_base = staging_ + (size_t) slot * staging_half_;
-        for (const Item& it : bt.items) {
-            uint8_t* to = dst_base + it.stage_off;
-            if (it.batch) {
-                batch_dst_.push_back(to);
-                batch_src_.push_back(it.host);
-                batch_len_.push_back(it.bytes);
-            } else {
-                cudaMemcpyAsync(to, it.host, it.bytes, cudaMemcpyHostToDevice, copy_);
+        // Collect pageable items into pinned bounce using persistent CopyPool when it fits.
+        uint64_t page_bytes = 0;
+        for (const Item& it : sc.copies)
+            if (!it.batch) page_bytes += align256(it.bytes);
+        const bool use_bounce = sc.has_pageable && hy_bounce_h_[slot] != nullptr && page_bytes <= hy_bounce_half_;
+        if (use_bounce) {
+            if (idx >= 2) cudaEventSynchronize(copied_[slot]);
+            copy_jobs.clear();
+            copy_jobs.reserve(sc.copies.size());
+            uint64_t off = 0;
+            for (const Item& it : sc.copies) {
+                if (hy_prof_.on) hy_prof_.ram_bytes += it.bytes;
+                if (it.batch) {
+                    batch_dst_.push_back(dst_base + it.stage_off);
+                    batch_src_.push_back(it.host);
+                    batch_len_.push_back(it.bytes);
+                } else {
+                    copy_jobs.push_back({hy_bounce_h_[slot] + off, it.host, it.bytes, it.stage_off});
+                    off += align256(it.bytes);
+                }
             }
+            if (copy_pool_) {
+                copy_pool_->run(copy_jobs);
+            } else {
+                for (const CopyPool::Job& j : copy_jobs) std::memcpy(j.dst, j.src, (size_t) j.bytes);
+            }
+            for (const CopyPool::Job& j : copy_jobs) {
+                batch_dst_.push_back(dst_base + j.stage_off);
+                batch_src_.push_back(j.dst);
+                batch_len_.push_back(j.bytes);
+            }
+            flush_copies(cudaMemcpyHostToDevice, copy_);
+        } else {
+            for (const Item& it : sc.copies) {
+                uint8_t* to = dst_base + it.stage_off;
+                if (hy_prof_.on) hy_prof_.ram_bytes += it.bytes;
+                if (it.batch) {
+                    batch_dst_.push_back(to);
+                    batch_src_.push_back(it.host);
+                    batch_len_.push_back(it.bytes);
+                } else {
+                    cudaMemcpyAsync(to, it.host, it.bytes, cudaMemcpyHostToDevice, copy_);
+                }
+            }
+            flush_copies(cudaMemcpyHostToDevice, copy_);
         }
-        flush_copies(cudaMemcpyHostToDevice, copy_);
         cudaEventRecord(copied_[slot], copy_);
     };
 
-    const auto run_batch = [&](const Batch& bt, int slot, bool wait_copy) {
+    uint64_t meta_seq = 0;
+    const auto run_batch = [&](const Batch& bt, int stg_slot, bool wait_copy, bool record_done) {
         if (bt.items.empty() || bt.pair_cnt <= 0) return;
-        cudaEventSynchronize(done_[slot]);
+        const int mslot = (int) (meta_seq & (kSbRing - 1));
+        if (meta_seq >= kSbRing) cudaEventSynchronize(meta_done_[mslot]);
+        ++meta_seq;
         const int G = (int) bt.items.size();
-        const uint8_t* stg_base = staging_ + (size_t) slot * staging_half_;
+        const uint8_t* stg_base = staging_ + (size_t) stg_slot * staging_half_;
         int32_t acc = 0;
-        sb_bounds_h_[slot][0] = 0;
+        sb_bounds_h_[mslot][0] = 0;
         for (int q = 0; q < G; ++q) {
             const Item& it = bt.items[(size_t) q];
-            const uint8_t* base = bt.on_vram ? it.dev : (stg_base + it.stage_off);
-            sb_up_ptrs_h_[slot][q] = base;
-            sb_dn_ptrs_h_[slot][q] = base + it.down_off;
-            sb_slices_h_[slot][q] = {it.src_off, acc, it.len};
+            if (bt.is_q2mx) {
+                const uint8_t* base = hy_q2mx_buf_ + (size_t) it.q2mx_slot * q2mx_exp_bytes;
+                sb_up_ptrs_h_[mslot][q] = base;
+                sb_dn_ptrs_h_[mslot][q] = base + q2mx_mat_bytes;
+            } else {
+                const uint8_t* base = bt.on_vram ? it.dev : (stg_base + it.stage_off);
+                sb_up_ptrs_h_[mslot][q] = base;
+                sb_dn_ptrs_h_[mslot][q] = base + it.down_off;
+            }
+            sb_slices_h_[mslot][q] = {it.src_off, acc, it.len};
             acc += it.len;
-            sb_bounds_h_[slot][q + 1] = acc;
+            sb_bounds_h_[mslot][q + 1] = acc;
         }
-        if (wait_copy) cudaStreamWaitEvent(st, copied_[slot], 0);
-        cudaMemcpyAsync(sb_bounds_d_[slot], sb_bounds_h_[slot], (size_t) (G + 1) * sizeof(int32_t), cudaMemcpyHostToDevice, st);
-        cudaMemcpyAsync(sb_up_ptrs_d_[slot], sb_up_ptrs_h_[slot], (size_t) G * sizeof(void*), cudaMemcpyHostToDevice, st);
-        cudaMemcpyAsync(sb_dn_ptrs_d_[slot], sb_dn_ptrs_h_[slot], (size_t) G * sizeof(void*), cudaMemcpyHostToDevice, st);
-        cudaMemcpyAsync(sb_slices_d_[slot], sb_slices_h_[slot], (size_t) G * sizeof(PairSlice), cudaMemcpyHostToDevice, st);
-        hybrid_compact_pairs(eb_.tok, eb_.dst, sb_slices_d_[slot], G, sb_tok_, sb_dst_, st);
+        cudaMemcpyAsync(sb_bounds_d_[mslot], sb_bounds_h_[mslot], (size_t) (G + 1) * sizeof(int32_t), cudaMemcpyHostToDevice, st);
+        cudaMemcpyAsync(sb_up_ptrs_d_[mslot], sb_up_ptrs_h_[mslot], (size_t) G * sizeof(void*), cudaMemcpyHostToDevice, st);
+        cudaMemcpyAsync(sb_dn_ptrs_d_[mslot], sb_dn_ptrs_h_[mslot], (size_t) G * sizeof(void*), cudaMemcpyHostToDevice, st);
+        cudaMemcpyAsync(sb_slices_d_[mslot], sb_slices_h_[mslot], (size_t) G * sizeof(PairSlice), cudaMemcpyHostToDevice, st);
+        cudaEventRecord(meta_done_[mslot], st);
+        hybrid_compact_pairs(eb_.tok, eb_.dst, sb_slices_d_[mslot], G, sb_tok_, sb_dst_, st);
+        if (wait_copy) cudaStreamWaitEvent(st, copied_[stg_slot], 0);
         if (bt.ut == kTypeMxfp4 && bt.dt == kTypeMxfp4) {
-            mx::plan_blocks_w4(sb_bounds_d_[slot], G, sb_blk_, st);
+            mx::plan_blocks_w4(sb_bounds_d_[mslot], G, sb_blk_, st);
             mx::Product up;
-            up.blobs = reinterpret_cast<const unsigned long long*>(sb_up_ptrs_d_[slot]);
+            up.blobs = reinterpret_cast<const unsigned long long*>(sb_up_ptrs_d_[mslot]);
             up.w_rows = F;
             up.w_cols = LT;
             up.n = G;
             up.act = hy_xq_lat_mx_;
             up.act_rows = T;
-            up.bounds = sb_bounds_d_[slot];
+            up.bounds = sb_bounds_d_[mslot];
             up.blk_off = sb_blk_;
             up.blocks = mx::max_blocks_w4(bt.pair_cnt, G);
             up.ids = sb_tok_;
@@ -1140,7 +1796,37 @@ void PromptPath::hybrid_experts(int l, const float* lat, const int32_t* ids, con
             mx::run(up, st);
             mx::Product dn = up;
             dn.relu2_act = nullptr;
-            dn.blobs = reinterpret_cast<const unsigned long long*>(sb_dn_ptrs_d_[slot]);
+            dn.blobs = reinterpret_cast<const unsigned long long*>(sb_dn_ptrs_d_[mslot]);
+            dn.w_rows = LT;
+            dn.w_cols = F;
+            dn.act = sb_xq_h_;
+            dn.act_rows = bt.pair_cnt;
+            dn.ids = nullptr;
+            dn.dst_ids = sb_iota_;
+            dn.dst = sb_out_;
+            dn.ld_dst = LT;
+            mx::run(dn, st);
+        } else if (bt.is_q2mx) {
+            mx::plan_blocks(sb_bounds_d_[mslot], G, sb_blk_, st);
+            mx::Product up;
+            up.blobs = reinterpret_cast<const unsigned long long*>(sb_up_ptrs_d_[mslot]);
+            up.w_rows = F;
+            up.w_cols = LT;
+            up.n = G;
+            up.act = hy_xq_lat_mx_;
+            up.act_rows = T;
+            up.bounds = sb_bounds_d_[mslot];
+            up.blk_off = sb_blk_;
+            up.blocks = mx::max_blocks(bt.pair_cnt, G);
+            up.ids = sb_tok_;
+            up.w_mxfp4 = false;
+            up.relu2_act = sb_xq_h_;
+            up.relu2_rows = bt.pair_cnt;
+            up.relu2_cap = g.clamp;
+            mx::run(up, st);
+            mx::Product dn = up;
+            dn.relu2_act = nullptr;
+            dn.blobs = reinterpret_cast<const unsigned long long*>(sb_dn_ptrs_d_[mslot]);
             dn.w_rows = LT;
             dn.w_cols = F;
             dn.act = sb_xq_h_;
@@ -1154,12 +1840,12 @@ void PromptPath::hybrid_experts(int l, const float* lat, const int32_t* ids, con
             mmq::quantize(lat, sb_tok_, sb_xq_lat_, bt.ut, LT, LT, bt.pair_cnt, st);
             mmq::Product up;
             up.type = bt.ut;
-            up.w_ptrs = sb_up_ptrs_d_[slot];
+            up.w_ptrs = sb_up_ptrs_d_[mslot];
             up.w_rows = F;
             up.w_cols = LT;
             up.n = G;
             up.xq = sb_xq_lat_;
-            up.bounds = sb_bounds_d_[slot];
+            up.bounds = sb_bounds_d_[mslot];
             up.ids = sb_iota_;
             up.total_rows = bt.pair_cnt;
             up.max_rows = bt.max_cnt;
@@ -1169,12 +1855,12 @@ void PromptPath::hybrid_experts(int l, const float* lat, const int32_t* ids, con
             mmq::relu2_quantize(sb_h_, sb_xq_h_, bt.dt, bt.pair_cnt, F, g.clamp, st);
             mmq::Product dn;
             dn.type = bt.dt;
-            dn.w_ptrs = sb_dn_ptrs_d_[slot];
+            dn.w_ptrs = sb_dn_ptrs_d_[mslot];
             dn.w_rows = LT;
             dn.w_cols = F;
             dn.n = G;
             dn.xq = sb_xq_h_;
-            dn.bounds = sb_bounds_d_[slot];
+            dn.bounds = sb_bounds_d_[mslot];
             dn.ids = sb_iota_;
             dn.total_rows = bt.pair_cnt;
             dn.max_rows = bt.max_cnt;
@@ -1183,15 +1869,87 @@ void PromptPath::hybrid_experts(int l, const float* lat, const int32_t* ids, con
             mmq_->run(dn, st);
         }
         hybrid_weighted_add(sb_out_, sb_dst_, rw, bt.pair_cnt, K, LT, sum_lat, st);
-        cudaEventRecord(done_[slot], st);
+        if (record_done) cudaEventRecord(done_[stg_slot], st);
     };
 
-    // Kick off first RAM sub-batch copy before running VRAM homes so PCIe overlaps with FP8 tensor cores.
-    if (!ram_plan.empty()) issue_copy(0);
-    for (const Batch& vb : vram_plan) run_batch(vb, 0, false);
-    for (size_t i = 0; i < ram_plan.size(); ++i) {
-        if (i + 1 < ram_plan.size()) issue_copy(i + 1);
-        run_batch(ram_plan[i], (int) (i & 1), true);
+    // Kick off first RAM StageChunk copy asynchronously before running VRAM homes so CPU bounce + PCIe overlap GPU.
+    const bool use_async_prod = copy_pool_ != nullptr;
+    const auto submit_copy = [&](size_t idx) {
+        const int slot = (int) (idx & 1);
+        if (use_async_prod) copy_pool_->submit_slot(slot, [&, idx] { issue_copy(idx); });
+        else issue_copy(idx);
+    };
+    if (!ram_chunks.empty()) submit_copy(0);
+    const auto tv0 = hy_prof_.on ? clk::now() : clk::time_point{};
+    for (const Batch& vb : vram_plan) run_batch(vb, 0, false, false);
+    if (hy_prof_.on) {
+        hy_prof_.vram_batches += vram_plan.size();
+        cudaStreamSynchronize(st);
+        hy_prof_.vram_ms += std::chrono::duration<double, std::milli>(clk::now() - tv0).count();
+    }
+    const int64_t q2_mat_blocks = (int64_t) LT * F / 256;
+    for (size_t i = 0; i < ram_chunks.size(); ++i) {
+        const int slot = (int) (i & 1);
+        const auto tw0 = hy_prof_.on ? clk::now() : clk::time_point{};
+        if (use_async_prod) copy_pool_->wait_slot(slot);
+        if (hy_prof_.on) {
+            cudaEventSynchronize(copied_[slot]);
+            hy_prof_.ram_copy_wait_ms += std::chrono::duration<double, std::milli>(clk::now() - tw0).count();
+        }
+        // Start filling the OTHER slot on the background producer BEFORE running this slot's GPU compute.
+        if (i + 1 < ram_chunks.size()) submit_copy(i + 1);
+        const auto tm0 = hy_prof_.on ? clk::now() : clk::time_point{};
+        const StageChunk& sc = ram_chunks[i];
+        if (sc.is_q2mx && !sc.copies.empty()) {
+            if (i >= 2) cudaEventSynchronize(done_[slot]);
+            const int n_q2 = (int) sc.copies.size();
+            const uint8_t* stg_base = staging_ + (size_t) slot * staging_half_;
+            for (int qi = 0; qi < n_q2; ++qi) {
+                const Item& it = sc.copies[(size_t) qi];
+                const uint8_t* src_base = stg_base + it.stage_off;
+                uint8_t* dst_base = hy_q2mx_buf_ + (size_t) it.q2mx_slot * q2mx_exp_bytes;
+                hy_dq_src_h_[slot][2 * qi] = src_base;
+                hy_dq_src_h_[slot][2 * qi + 1] = src_base + it.down_off;
+                hy_dq_dst_h_[slot][2 * qi] = dst_base;
+                hy_dq_dst_h_[slot][2 * qi + 1] = dst_base + q2mx_mat_bytes;
+            }
+            const size_t ptr_bytes = (size_t) 2 * n_q2 * sizeof(void*);
+            cudaMemcpyAsync(hy_dq_src_d_[slot], hy_dq_src_h_[slot], ptr_bytes, cudaMemcpyHostToDevice, st);
+            cudaMemcpyAsync(hy_dq_dst_d_[slot], hy_dq_dst_h_[slot], ptr_bytes, cudaMemcpyHostToDevice, st);
+            cudaStreamWaitEvent(st, copied_[slot], 0);
+            dequant_q2k_to_mxfp8_batch(hy_dq_src_d_[slot], hy_dq_dst_d_[slot], 2 * n_q2, q2_mat_blocks, st);
+            // Release staging_[slot] immediately after dequant so copy_ can refill it during mx::run!
+            cudaEventRecord(done_[slot], st);
+            if (hy_prof_.on) {
+                cudaEventSynchronize(done_[slot]);
+                hy_prof_.ram_dq_ms += std::chrono::duration<double, std::milli>(clk::now() - tm0).count();
+            }
+            const auto tr0 = hy_prof_.on ? clk::now() : clk::time_point{};
+            const auto& bts = sc.batches;
+            for (size_t bi = 0; bi < bts.size(); ++bi)
+                run_batch(bts[bi], slot, false, false);
+            if (hy_prof_.on) {
+                hy_prof_.ram_copies += 1;
+                hy_prof_.ram_batches += sc.batches.size();
+                cudaStreamSynchronize(st);
+                hy_prof_.ram_mmq_ms += std::chrono::duration<double, std::milli>(clk::now() - tr0).count();
+            }
+        } else {
+            const auto& bts = sc.batches;
+            for (size_t bi = 0; bi < bts.size(); ++bi)
+                run_batch(bts[bi], slot, bi == 0, bi + 1 == bts.size());
+            if (hy_prof_.on) {
+                hy_prof_.ram_copies += 1;
+                hy_prof_.ram_batches += sc.batches.size();
+                cudaStreamSynchronize(st);
+                hy_prof_.ram_mmq_ms += std::chrono::duration<double, std::milli>(clk::now() - tm0).count();
+            }
+        }
+    }
+    if (use_async_prod) copy_pool_->wait_idle();
+    if (hy_bounce_h_[0] && !ram_chunks.empty()) {
+        cudaEventSynchronize(copied_[0]);
+        if (ram_chunks.size() > 1) cudaEventSynchronize(copied_[1]);
     }
 }
 

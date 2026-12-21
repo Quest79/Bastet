@@ -297,27 +297,21 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
     extern __shared__ __align__(1024) uint8_t smem[];
     __shared__ int32_t tok_s[BT];
 
-    // W4 tasks are one 1D grid in expert-major order, row tile outer and token block inner: each row tile's
-    // weight slice stays hot across an expert's token blocks.
+    // All tasks use one 1D grid in expert-major order, row tile outer and token block inner: each row tile's
+    // weight slice stays hot in L2 across all token blocks of that expert or dense matrix.
     const int rt = a.row_tiles;
-    const int key = W4 ? (int) blockIdx.x : (int) blockIdx.y;
-    if (key >= (W4 ? a.blk_off[a.n] * rt : a.blk_off[a.n])) return;
+    const int key = (int) blockIdx.x;
+    if (key >= a.blk_off[a.n] * rt) return;
     int lo = 0, hi = a.n;
     while (hi - lo > 1) {
         const int mid = (lo + hi) >> 1;
-        if ((W4 ? a.blk_off[mid] * rt : a.blk_off[mid]) <= key) lo = mid; else hi = mid;
+        if (a.blk_off[mid] * rt <= key) lo = mid; else hi = mid;
     }
     const int j = lo;
-    int tp, rb;
-    if constexpr (W4) {
-        const int nb = a.blk_off[j + 1] - a.blk_off[j];
-        const int local = key - a.blk_off[j] * rt;
-        rb = local / nb;
-        tp = local - rb * nb;
-    } else {
-        tp = key - a.blk_off[j];
-        rb = (int) blockIdx.x;
-    }
+    const int nb = a.blk_off[j + 1] - a.blk_off[j];
+    const int local = key - a.blk_off[j] * rt;
+    const int rb = local / nb;
+    const int tp = local - rb * nb;
     const int cnt = a.bounds[j + 1] - a.bounds[j];
     const int first = tp * BT;
     if (first >= cnt) return;
@@ -746,20 +740,19 @@ void run(const Product& p, void* stream) {
         a.mx_scales = a.mx_codes + scale_off(p.relu2_rows, p.w_rows);
         a.relu2_cap = p.relu2_cap;
     }
-    const dim3 grid((unsigned) (p.w_rows / kBR), (unsigned) p.blocks);
+    const dim3 grid((unsigned) (p.blocks * a.row_tiles));
     cudaStream_t s = (cudaStream_t) stream;
     if (p.w_mxfp4) {
         if (p.swiglu) {
             basalt::log::error("basalt", "prefill mxfp8: MXFP4 weights take the plain product");
             std::exit(1);
         }
-        const dim3 wgrid((unsigned) (p.blocks * a.row_tiles));
-        if (p.ids) gemm_kernel<true, false, true><<<wgrid, kThreads, kSmemBytes4, s>>>(a);
-        else       gemm_kernel<false, false, true><<<wgrid, kThreads, kSmemBytes4, s>>>(a);
+        if (p.ids) gemm_kernel<true, false, true><<<grid, kThreads, kSmemBytes4, s>>>(a);
+        else       gemm_kernel<false, false, true><<<grid, kThreads, kSmemBytes4, s>>>(a);
     }
     else if (p.ids && p.swiglu)  gemm_kernel<true, true, false><<<grid, kThreads, kSmemBytes, s>>>(a);
     else if (!p.ids && p.swiglu) gemm_kernel<false, true, false><<<grid, kThreads, kSmemBytes, s>>>(a);
-    else if (p.ids && !p.swiglu) gemm_kernel<true, false, false><<<grid, kThreads, kSmemBytes, s>>>(a);
+    else if (p.ids)              gemm_kernel<true, false, false><<<grid, kThreads, kSmemBytes, s>>>(a);
     else                         gemm_kernel<false, false, false><<<grid, kThreads, kSmemBytes, s>>>(a);
     ck("run");
 }

@@ -167,6 +167,34 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         copies = (int) std::min<int64_t>(copies, cap_per_layer_);
         main_homes = (int) std::min<int64_t>(main_homes, cap_per_layer_);
     }
+    // Don't reserve VRAM slots past the max number of gpu_only_type experts per layer: expert_tier_ram refuses
+    // non-matching experts into those slots, which would otherwise hold ~1.2 GiB of empty dead VRAM.
+    if (s_.gpu_only_type >= 0 && any_per_expert) {
+        const auto& lay = kernels::cpu::expert_layout();
+        int max_gpu_ok = 0;
+        for (int l = 0; l < n_layers_; ++l) {
+            if (!has_per_expert(l)) {
+                max_gpu_ok = n_expert_;
+                break;
+            }
+            const ExpertTierSpec::Layer& el = s_.layers[(size_t) l];
+            const bool from_spec = el.has_per_expert();
+            int ok_l = 0;
+            for (int e = 0; e < n_expert_; ++e) {
+                if (blob_bytes_at(l, e) == 0) continue;
+                const int gu = from_spec ? el.expert_gu_type[(size_t) e] : lay.gu_type(l, e);
+                const int dt = from_spec ? el.expert_d_type[(size_t) e] : lay.d_type(l, e);
+                if (gu == s_.gpu_only_type && dt == s_.gpu_only_type) ++ok_l;
+            }
+            max_gpu_ok = std::max(max_gpu_ok, ok_l);
+        }
+        if (main_homes > max_gpu_ok) {
+            basalt::log::info(s_.area.c_str(),
+                              "capping VRAM homes %d -> %d per layer (only %d type-%d experts per layer)",
+                              main_homes, max_gpu_ok, max_gpu_ok, s_.gpu_only_type);
+            main_homes = max_gpu_ok;
+        }
+    }
 
     // The second cards (model::PeerHooks): each owns a block of layers and holds that block's second-card homes, so every
     // layer has one. They open here, before the prompt buffers and the RAM reading below, so the RAM tier sees their host

@@ -8,6 +8,7 @@
 #include "q8_1_put.cuh"
 
 #include <cuda_bf16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -107,6 +108,251 @@ __global__ void bf16_lo_kernel(const float* __restrict__ x, uint16_t* __restrict
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
         const float hi = __uint_as_float((uint32_t) hl[i] << 16);
         hl[i] = __bfloat16_as_ushort(__float2bfloat16_rn(x[i] - hi));
+    }
+}
+
+__global__ void f32_to_bf16_kernel(const float* __restrict__ x, uint16_t* __restrict__ y, int64_t n) {
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
+        y[i] = __bfloat16_as_ushort(__float2bfloat16_rn(x[i]));
+}
+
+__global__ void bf16_to_f32_kernel(const uint16_t* __restrict__ x, float* __restrict__ y, int64_t n) {
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
+        y[i] = __bfloat162float(__ushort_as_bfloat16(x[i]));
+}
+
+// 1 thread per 32-element MXFP8 scale group (8 threads per 256-element block_q2_K = 84 B -> 2x132 B block_mxfp8).
+__global__ void dequant_q2k_to_mxfp8_kernel(const uint8_t* const* __restrict__ src_ptrs,
+                                            uint8_t* const* __restrict__ dst_ptrs,
+                                            int64_t n_q2_blocks) {
+    const int e = blockIdx.y;
+    const uint8_t* __restrict__ src_base = src_ptrs[e];
+    uint8_t* __restrict__ dst_base = dst_ptrs[e];
+    const int64_t total_groups = n_q2_blocks * 8;
+    for (int64_t tg = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; tg < total_groups;
+         tg += (int64_t) gridDim.x * blockDim.x) {
+        const int64_t bi = tg >> 3;
+        const int g = (int) (tg & 7);
+        const uint8_t* blk = src_base + bi * 84;
+        const half2 dm = *reinterpret_cast<const half2*>(blk + 80);
+        const float d = __half2float(dm.x);
+        const float dmin = __half2float(dm.y);
+        const int h = g >> 2;
+        const int shift = (g & 3) * 2;
+        const uint8_t* q = blk + 16 + h * 32;
+        const uint8_t sc0 = blk[g * 2];
+        const uint8_t sc1 = blk[g * 2 + 1];
+        const float dl0 = d * (float) (sc0 & 0x0F);
+        const float ml0 = dmin * (float) (sc0 >> 4);
+        const float dl1 = d * (float) (sc1 & 0x0F);
+        const float ml1 = dmin * (float) (sc1 >> 4);
+        float v[32];
+        float amax = 0.0f;
+#pragma unroll
+        for (int l = 0; l < 16; ++l) {
+            const float v0 = dl0 * (float) ((q[l] >> shift) & 3) - ml0;
+            const float v1 = dl1 * (float) ((q[l + 16] >> shift) & 3) - ml1;
+            v[l] = v0;
+            v[l + 16] = v1;
+            amax = fmaxf(amax, fmaxf(fabsf(v0), fabsf(v1)));
+        }
+        uint8_t sb = 0u;
+        float inv = 0.0f;
+        if (amax > 0.0f) {
+            const float ratio = amax * (1.0f / 448.0f);
+            const uint32_t bits = __float_as_uint(ratio);
+            int ex = (int) ((bits >> 23) & 0xFFu) - 127 + ((bits & 0x7FFFFFu) != 0u ? 1 : 0);
+            if (ex < -127) ex = -127;
+            if (ex > 127) ex = 127;
+            sb = (uint8_t) (ex + 127);
+            inv = sb == 0u ? __uint_as_float(0x7F000000u) : __uint_as_float((uint32_t) (254 - sb) << 23);
+        }
+        uint8_t* out = dst_base + (bi * 2 + h) * 132;
+        out[g & 3] = sb;
+        uint32_t* out32 = reinterpret_cast<uint32_t*>(out + 4 + (g & 3) * 32);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const uint16_t p0 = (uint16_t) __nv_cvt_float2_to_fp8x2(
+                make_float2(v[k * 4 + 0] * inv, v[k * 4 + 1] * inv), __NV_SATFINITE, __NV_E4M3);
+            const uint16_t p1 = (uint16_t) __nv_cvt_float2_to_fp8x2(
+                make_float2(v[k * 4 + 2] * inv, v[k * 4 + 3] * inv), __NV_SATFINITE, __NV_E4M3);
+            out32[k] = (uint32_t) p0 | ((uint32_t) p1 << 16);
+        }
+    }
+}
+
+// Coalesced warp-cooperative Q2_K -> MXFP8: 1 warp processes 4 Q2_K blocks (336 B = 21 u4) -> 8 MXFP8 blocks (1056 B = 66 u4).
+// Uses monotonic q in {0..3} min/max via __vminu4/__vmaxu4 to eliminate the 32-float register buffer.
+__global__ void __launch_bounds__(256) dequant_q2k_to_mxfp8_warp_kernel(const uint8_t* const* __restrict__ src_ptrs,
+                                                                        uint8_t* const* __restrict__ dst_ptrs,
+                                                                        int64_t n_grp4) {
+    __shared__ __align__(16) uint32_t s_in[8][84];
+    __shared__ __align__(16) uint32_t s_out[8][264];
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int e = blockIdx.y;
+    const uint8_t* __restrict__ src_base = src_ptrs[e];
+    uint8_t* __restrict__ dst_base = dst_ptrs[e];
+    const bool aligned16 = ((((uintptr_t) src_base | (uintptr_t) dst_base) & 15u) == 0u);
+    const int64_t base_grp = (int64_t) blockIdx.x * 8 + warp;
+    const int64_t stride_grp = (int64_t) gridDim.x * 8;
+    for (int64_t grp = base_grp; grp < n_grp4; grp += stride_grp) {
+        if (aligned16) {
+            if (lane < 21) {
+                reinterpret_cast<uint4*>(s_in[warp])[lane] =
+                    reinterpret_cast<const uint4*>(src_base + grp * 336)[lane];
+            }
+        } else {
+            const uint32_t* g_in = reinterpret_cast<const uint32_t*>(src_base + grp * 336);
+            if (lane < 21) {
+                s_in[warp][lane] = g_in[lane];
+                s_in[warp][lane + 21] = g_in[lane + 21];
+                s_in[warp][lane + 42] = g_in[lane + 42];
+                s_in[warp][lane + 63] = g_in[lane + 63];
+            }
+        }
+        __syncwarp();
+        const int bi = lane >> 3;
+        const int g = lane & 7;
+        const uint8_t* blk = reinterpret_cast<const uint8_t*>(s_in[warp]) + bi * 84;
+        const half2 dm = *reinterpret_cast<const half2*>(blk + 80);
+        const float d = __half2float(dm.x);
+        const float dmin = __half2float(dm.y);
+        const int h = g >> 2;
+        const int shift = (g & 3) * 2;
+        const uint32_t* q32 = reinterpret_cast<const uint32_t*>(blk + 16 + h * 32);
+        const uint8_t sc0 = blk[g * 2];
+        const uint8_t sc1 = blk[g * 2 + 1];
+        const float dl0 = d * (float) (sc0 & 0x0F);
+        const float ml0 = dmin * (float) (sc0 >> 4);
+        const float dl1 = d * (float) (sc1 & 0x0F);
+        const float ml1 = dmin * (float) (sc1 >> 4);
+        uint32_t q0[4], q1[4];
+        uint32_t lo0 = 0x03030303u, hi0 = 0u;
+        uint32_t lo1 = 0x03030303u, hi1 = 0u;
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            const uint32_t a0 = (q32[w] >> shift) & 0x03030303u;
+            const uint32_t a1 = (q32[w + 4] >> shift) & 0x03030303u;
+            q0[w] = a0;
+            q1[w] = a1;
+            lo0 = __vminu4(lo0, a0);
+            hi0 = __vmaxu4(hi0, a0);
+            lo1 = __vminu4(lo1, a1);
+            hi1 = __vmaxu4(hi1, a1);
+        }
+        lo0 = __vminu4(lo0, lo0 >> 16);
+        lo0 = __vminu4(lo0, lo0 >> 8);
+        hi0 = __vmaxu4(hi0, hi0 >> 16);
+        hi0 = __vmaxu4(hi0, hi0 >> 8);
+        lo1 = __vminu4(lo1, lo1 >> 16);
+        lo1 = __vminu4(lo1, lo1 >> 8);
+        hi1 = __vmaxu4(hi1, hi1 >> 16);
+        hi1 = __vmaxu4(hi1, hi1 >> 8);
+        const float amax0 = fmaxf(fabsf(dl0 * (float) (lo0 & 3u) - ml0), fabsf(dl0 * (float) (hi0 & 3u) - ml0));
+        const float amax1 = fmaxf(fabsf(dl1 * (float) (lo1 & 3u) - ml1), fabsf(dl1 * (float) (hi1 & 3u) - ml1));
+        const float amax = fmaxf(amax0, amax1);
+        uint8_t sb = 0u;
+        float inv = 0.0f;
+        if (amax > 0.0f) {
+            const uint32_t bits = __float_as_uint(amax * (1.0f / 448.0f));
+            int ex = (int) ((bits >> 23) & 0xFFu) - 127 + ((bits & 0x7FFFFFu) != 0u ? 1 : 0);
+            if (ex < -127) ex = -127;
+            if (ex > 127) ex = 127;
+            sb = (uint8_t) (ex + 127);
+            inv = sb == 0u ? __uint_as_float(0x7F000000u) : __uint_as_float((uint32_t) (254 - sb) << 23);
+        }
+        const float dl0i = dl0 * inv, ml0i = -ml0 * inv;
+        const float dl1i = dl1 * inv, ml1i = -ml1 * inv;
+        uint8_t* out = reinterpret_cast<uint8_t*>(s_out[warp]) + (bi * 2 + h) * 132;
+        out[g & 3] = sb;
+        uint32_t* out32 = reinterpret_cast<uint32_t*>(out + 4 + (g & 3) * 32);
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            const uint32_t a0 = q0[w];
+            const uint16_t p0 = (uint16_t) __nv_cvt_float2_to_fp8x2(
+                make_float2(fmaf(dl0i, (float) (a0 & 3u), ml0i),
+                            fmaf(dl0i, (float) ((a0 >> 8) & 3u), ml0i)),
+                __NV_SATFINITE, __NV_E4M3);
+            const uint16_t p1 = (uint16_t) __nv_cvt_float2_to_fp8x2(
+                make_float2(fmaf(dl0i, (float) ((a0 >> 16) & 3u), ml0i),
+                            fmaf(dl0i, (float) ((a0 >> 24) & 3u), ml0i)),
+                __NV_SATFINITE, __NV_E4M3);
+            out32[w] = (uint32_t) p0 | ((uint32_t) p1 << 16);
+            const uint32_t a1 = q1[w];
+            const uint16_t q_p0 = (uint16_t) __nv_cvt_float2_to_fp8x2(
+                make_float2(fmaf(dl1i, (float) (a1 & 3u), ml1i),
+                            fmaf(dl1i, (float) ((a1 >> 8) & 3u), ml1i)),
+                __NV_SATFINITE, __NV_E4M3);
+            const uint16_t q_p1 = (uint16_t) __nv_cvt_float2_to_fp8x2(
+                make_float2(fmaf(dl1i, (float) ((a1 >> 16) & 3u), ml1i),
+                            fmaf(dl1i, (float) ((a1 >> 24) & 3u), ml1i)),
+                __NV_SATFINITE, __NV_E4M3);
+            out32[w + 4] = (uint32_t) q_p0 | ((uint32_t) q_p1 << 16);
+        }
+        __syncwarp();
+        if (aligned16) {
+            uint4* g_out4 = reinterpret_cast<uint4*>(dst_base + grp * 1056);
+            const uint4* s_out4 = reinterpret_cast<const uint4*>(s_out[warp]);
+            g_out4[lane] = s_out4[lane];
+            g_out4[lane + 32] = s_out4[lane + 32];
+            if (lane < 2) g_out4[lane + 64] = s_out4[lane + 64];
+        } else {
+            uint32_t* g_out = reinterpret_cast<uint32_t*>(dst_base + grp * 1056);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) g_out[lane + i * 32] = s_out[warp][lane + i * 32];
+            if (lane < 8) g_out[256 + lane] = s_out[warp][256 + lane];
+        }
+        __syncwarp();
+    }
+}
+
+// 1 thread per 32-element block_iq4_nl (18 B: half d, qs[16]) -> 1 quarter of a 132 B block_mxfp8.
+__global__ void dequant_iq4nl_to_mxfp8_kernel(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst,
+                                              int64_t n_mx_blocks) {
+    static constexpr int8_t kIq4Nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+    const int64_t total_groups = n_mx_blocks * 4;
+    for (int64_t tg = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; tg < total_groups;
+         tg += (int64_t) gridDim.x * blockDim.x) {
+        const uint8_t* blk = src + tg * 18;
+        const uint16_t d_bits = (uint16_t) blk[0] | ((uint16_t) blk[1] << 8);
+        const float d = __half2float(__ushort_as_half(d_bits));
+        const uint8_t* qs = blk + 2;
+        float v[32];
+        float amax = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            const uint8_t q = qs[j];
+            const float v0 = d * (float) kIq4Nl[q & 0x0F];
+            const float v1 = d * (float) kIq4Nl[q >> 4];
+            v[j] = v0;
+            v[j + 16] = v1;
+            amax = fmaxf(amax, fmaxf(fabsf(v0), fabsf(v1)));
+        }
+        uint8_t sb = 0u;
+        float inv = 0.0f;
+        if (amax > 0.0f) {
+            const float ratio = amax * (1.0f / 448.0f);
+            const uint32_t bits = __float_as_uint(ratio);
+            int ex = (int) ((bits >> 23) & 0xFFu) - 127 + ((bits & 0x7FFFFFu) != 0u ? 1 : 0);
+            if (ex < -127) ex = -127;
+            if (ex > 127) ex = 127;
+            sb = (uint8_t) (ex + 127);
+            inv = sb == 0u ? __uint_as_float(0x7F000000u) : __uint_as_float((uint32_t) (254 - sb) << 23);
+        }
+        const int64_t bi = tg >> 2;
+        const int qg = (int) (tg & 3);
+        uint8_t* out = dst + bi * 132;
+        out[qg] = sb;
+        uint32_t* out32 = reinterpret_cast<uint32_t*>(out + 4 + qg * 32);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const uint16_t p0 = (uint16_t) __nv_cvt_float2_to_fp8x2(
+                make_float2(v[k * 4 + 0] * inv, v[k * 4 + 1] * inv), __NV_SATFINITE, __NV_E4M3);
+            const uint16_t p1 = (uint16_t) __nv_cvt_float2_to_fp8x2(
+                make_float2(v[k * 4 + 2] * inv, v[k * 4 + 3] * inv), __NV_SATFINITE, __NV_E4M3);
+            out32[k] = (uint32_t) p0 | ((uint32_t) p1 << 16);
+        }
     }
 }
 
@@ -811,6 +1057,111 @@ void bf16_lo(const float* x, uint16_t* hi_lo, int64_t n, void* stream) {
     if (n <= 0) return;
     bf16_lo_kernel<<<elems_grid(n), 256, 0, (cudaStream_t) stream>>>(x, hi_lo, n);
     check("bf16_lo");
+}
+
+void f32_to_bf16(const float* x, uint16_t* y, int64_t n, void* stream) {
+    if (n <= 0) return;
+    f32_to_bf16_kernel<<<elems_grid(n), 256, 0, (cudaStream_t) stream>>>(x, y, n);
+    check("f32_to_bf16");
+}
+
+void bf16_to_f32(const uint16_t* x, float* y, int64_t n, void* stream) {
+    if (n <= 0) return;
+    bf16_to_f32_kernel<<<elems_grid(n), 256, 0, (cudaStream_t) stream>>>(x, y, n);
+    check("bf16_to_f32");
+}
+
+// Coalesced warp-cooperative IQ4_NL -> MXFP8: 1 warp processes 32 IQ4_NL blocks (576 B = 144 u32) -> 8 MXFP8 blocks (1056 B = 264 u32).
+__global__ void __launch_bounds__(256) dequant_iq4nl_to_mxfp8_warp_kernel(const uint8_t* __restrict__ src,
+                                                                          uint8_t* __restrict__ dst, int64_t n_grp8) {
+    static constexpr int8_t kIq4Nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+    __shared__ uint32_t s_in[8][144];
+    __shared__ uint32_t s_out[8][264];
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int64_t base_grp = (int64_t) blockIdx.x * 8 + warp;
+    const int64_t stride_grp = (int64_t) gridDim.x * 8;
+    for (int64_t grp = base_grp; grp < n_grp8; grp += stride_grp) {
+        const uint32_t* g_in = reinterpret_cast<const uint32_t*>(src + grp * 576);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) s_in[warp][lane + i * 32] = g_in[lane + i * 32];
+        if (lane < 16) s_in[warp][128 + lane] = g_in[128 + lane];
+        __syncwarp();
+        const uint8_t* blk = reinterpret_cast<const uint8_t*>(s_in[warp]) + lane * 18;
+        const uint16_t d_bits = (uint16_t) blk[0] | ((uint16_t) blk[1] << 8);
+        const float d = __half2float(__ushort_as_half(d_bits));
+        const uint8_t* qs = blk + 2;
+        float v[32];
+        float amax = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            const uint8_t q = qs[j];
+            const float v0 = d * (float) kIq4Nl[q & 0x0F];
+            const float v1 = d * (float) kIq4Nl[q >> 4];
+            v[j] = v0;
+            v[j + 16] = v1;
+            amax = fmaxf(amax, fmaxf(fabsf(v0), fabsf(v1)));
+        }
+        uint8_t sb = 0u;
+        float inv = 0.0f;
+        if (amax > 0.0f) {
+            const uint32_t bits = __float_as_uint(amax * (1.0f / 448.0f));
+            int ex = (int) ((bits >> 23) & 0xFFu) - 127 + ((bits & 0x7FFFFFu) != 0u ? 1 : 0);
+            if (ex < -127) ex = -127;
+            if (ex > 127) ex = 127;
+            sb = (uint8_t) (ex + 127);
+            inv = sb == 0u ? __uint_as_float(0x7F000000u) : __uint_as_float((uint32_t) (254 - sb) << 23);
+        }
+        uint8_t* out = reinterpret_cast<uint8_t*>(s_out[warp]) + (lane >> 2) * 132;
+        const int qg = lane & 3;
+        out[qg] = sb;
+        uint32_t* out32 = reinterpret_cast<uint32_t*>(out + 4 + qg * 32);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const uint16_t p0 = (uint16_t) __nv_cvt_float2_to_fp8x2(
+                make_float2(v[k * 4 + 0] * inv, v[k * 4 + 1] * inv), __NV_SATFINITE, __NV_E4M3);
+            const uint16_t p1 = (uint16_t) __nv_cvt_float2_to_fp8x2(
+                make_float2(v[k * 4 + 2] * inv, v[k * 4 + 3] * inv), __NV_SATFINITE, __NV_E4M3);
+            out32[k] = (uint32_t) p0 | ((uint32_t) p1 << 16);
+        }
+        __syncwarp();
+        uint32_t* g_out = reinterpret_cast<uint32_t*>(dst + grp * 1056);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) g_out[lane + i * 32] = s_out[warp][lane + i * 32];
+        if (lane < 8) g_out[256 + lane] = s_out[warp][256 + lane];
+        __syncwarp();
+    }
+}
+
+void dequant_q2k_to_mxfp8_batch(const uint8_t* const* src_ptrs, uint8_t* const* dst_ptrs, int n_exp,
+                                int64_t n_q2_blocks, void* stream) {
+    if (n_exp <= 0 || n_q2_blocks <= 0) return;
+    if ((n_q2_blocks & 3) == 0) {
+        const int64_t n_grp4 = n_q2_blocks >> 2;
+        const unsigned gx = (unsigned) std::min<int64_t>((n_grp4 + 7) / 8, 65535);
+        dequant_q2k_to_mxfp8_warp_kernel<<<dim3(gx, (unsigned) n_exp), 256, 0, (cudaStream_t) stream>>>(
+            src_ptrs, dst_ptrs, n_grp4);
+    } else {
+        const int64_t groups = n_q2_blocks * 8;
+        const unsigned gx = (unsigned) std::min<int64_t>((groups + 255) / 256, 65535);
+        dequant_q2k_to_mxfp8_kernel<<<dim3(gx, (unsigned) n_exp), 256, 0, (cudaStream_t) stream>>>(
+            src_ptrs, dst_ptrs, n_q2_blocks);
+    }
+    check("dequant_q2k_to_mxfp8_batch");
+}
+
+void dequant_iq4nl_to_mxfp8(const uint8_t* src, uint8_t* dst, int64_t n_mx_blocks, void* stream) {
+    if (n_mx_blocks <= 0) return;
+    if ((n_mx_blocks & 7) == 0 && ((((uintptr_t) src | (uintptr_t) dst) & 3u) == 0)) {
+        const int64_t n_grp8 = n_mx_blocks >> 3;
+        const unsigned gx = (unsigned) std::min<int64_t>((n_grp8 + 7) / 8, 65535);
+        dequant_iq4nl_to_mxfp8_warp_kernel<<<gx, 256, 0, (cudaStream_t) stream>>>(src, dst, n_grp8);
+    } else {
+        const int64_t groups = n_mx_blocks * 4;
+        const unsigned gx = (unsigned) std::min<int64_t>((groups + 255) / 256, 65535);
+        dequant_iq4nl_to_mxfp8_kernel<<<gx, 256, 0, (cudaStream_t) stream>>>(src, dst, n_mx_blocks);
+    }
+    check("dequant_iq4nl_to_mxfp8");
 }
 
 void add(const float* a, const float* b, float* y, int64_t n, void* stream) {

@@ -142,16 +142,23 @@ void Session::bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, 
 // The DeltaProduct of the rows' mixer inputs (w.xa) into w.upd. A window leaves the kept state as it is and records its
 // rows; a prompt slice's rows are kept as they go. A batch window's products run over every row, the recurrence over each
 // segment's rows on its session's state and records.
-void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq) {
+void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq,
+                  const float* xa_in, const float* proj_in) {
     const GdpShape& s = g_.gdp;
     const int E = g_.n_embd;
     const int64_t cc = s.conv_cols(), abw = (int64_t) s.heads * (1 + s.n), P = b.gdp.in.rows;
     const size_t sf = (size_t) s.heads * kGdpV * kGdpK;
-    mx8(w, b.gdp.in, w.xa, rows, w.proj, !xq);
+    const float* xa_p = xa_in ? xa_in : w.xa;
+    const float* proj_p = proj_in ? proj_in : w.proj;
+    auto& hp = prompt_->hybrid_prof();
+    const bool hprof = hp.on && !window && prompt_rows(rows);
+    using hclk = std::chrono::steady_clock;
+    const auto tg0 = hprof ? hclk::now() : hclk::time_point{};
+    if (!proj_in) mx8(w, b.gdp.in, xa_p, rows, w.proj, !xq);
     const bool batch = !segs_.empty();
     float* ab = window && !batch ? rec_ab_ + (size_t) b.state * kRows * abw : w.ab;
     const int64_t lab = window ? abw : abw + (int64_t) s.heads * s.rec_n();   // a prompt slice's rows keep their inner products after the decays
-    bf16(b.gdp.ab.w, abw, E, w.xa, rows, ab, lab);
+    bf16(b.gdp.ab.w, abw, E, xa_p, rows, ab, lab);
     float* st = gs_ + (size_t) b.state * sf;
     float* cst = gconv_ + (size_t) b.state * (s.conv - 1) * cc;
     if (window) {
@@ -159,24 +166,38 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
             const GdpOff off{(int64_t) b.state * (s.conv - 1) * cc, (int64_t) b.state * kRows * cc, (int64_t) b.state * kRows * abw,
                              (int64_t) b.state * (int64_t) sf};
             const int nseg = (int) segs_.size();
-            gdp_conv_prep_segs(w.proj, P, b.gdp.conv, rows, s, w.ab, abw, b.gdp.a_log, b.gdp.dt_bias, m_.batch().gseg, nseg, off,
+            gdp_conv_prep_segs(proj_p, P, b.gdp.conv, rows, s, w.ab, abw, b.gdp.a_log, b.gdp.dt_bias, m_.batch().gseg, nseg, off,
                                stream_);
             gdp_scan_segs(abw, s, w.go, m_.batch().gseg, nseg, off, stream_);
         } else {
             float* in = rec_in_ + (size_t) b.state * kRows * cc;
             float* conv = rec_conv_ + (size_t) b.state * kRows * cc;
             // the records keep the inputs and the prepared rows
-            gdp_conv_prep(w.proj, P, b.gdp.conv, cst, rows, s, conv, in, ab, abw, b.gdp.a_log, b.gdp.dt_bias, stream_);
+            gdp_conv_prep(proj_p, P, b.gdp.conv, cst, rows, s, conv, in, ab, abw, b.gdp.a_log, b.gdp.dt_bias, stream_);
             gdp_scan(conv, ab, abw, st, gs_win_ + (size_t) b.state * sf, rows, s, w.go, stream_);
         }
     } else {
-        gdp_conv_prep(w.proj, P, b.gdp.conv, cst, rows, s, w.conv, nullptr, ab, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
-        gdp_conv_commit(w.proj, P, 0, cst, 1, rows, s, stream_);
+        if (hprof) {
+            cudaStreamSynchronize(stream_);
+            hp.c_gdp_gemm_ms += std::chrono::duration<double, std::milli>(hclk::now() - tg0).count();
+        }
+        const auto ts0 = hprof ? hclk::now() : hclk::time_point{};
+        gdp_conv_prep(proj_p, P, b.gdp.conv, cst, rows, s, w.conv, nullptr, ab, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
+        gdp_conv_commit(proj_p, P, 0, cst, 1, rows, s, stream_);
         gdp_gram(w.conv, ab, lab, rows, s, stream_);
         gdp_scan_prompt(w.conv, ab, lab, st, st, rows, s, w.go, stream_);
+        if (hprof) {
+            cudaStreamSynchronize(stream_);
+            hp.c_gdp_scan_ms += std::chrono::duration<double, std::milli>(hclk::now() - ts0).count();
+        }
     }
-    gdp_gate_norm(w.go, w.proj + cc, P, b.gdp.norm, g_.rms_eps, rows, s, w.gn, prompt_rows(rows) ? nullptr : w.xq, stream_);
+    const auto tg1 = hprof ? hclk::now() : hclk::time_point{};
+    gdp_gate_norm(w.go, proj_p + cc, P, b.gdp.norm, g_.rms_eps, rows, s, w.gn, prompt_rows(rows) ? nullptr : w.xq, stream_);
     mx8(w, b.gdp.out, w.gn, rows, w.upd, prompt_rows(rows));
+    if (hprof) {
+        cudaStreamSynchronize(stream_);
+        hp.c_gdp_gemm_ms += std::chrono::duration<double, std::milli>(hclk::now() - tg1).count();
+    }
 }
 
 const SdsaCache& Session::seg_cache(const Seg& sg, int state) const {
@@ -213,12 +234,21 @@ void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const
 // segment's rows read its session's cache (layer `state`) up to its own keys' bound.
 void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos,
                    int64_t keys, float* out, bool xq, int state) {
+    auto& hp = prompt_->hybrid_prof();
+    const bool hprof = hp.on && prompt_rows(rows);
+    using hclk = std::chrono::steady_clock;
+    const auto ts0 = hprof ? hclk::now() : hclk::time_point{};
     sdsa_keys(w, s, c, x, rows, pos, false, xq, state);
+    if (hprof) {
+        cudaStreamSynchronize(stream_);
+        hp.c_sdsa_gemm_ms += std::chrono::duration<double, std::milli>(hclk::now() - ts0).count();
+    }
     const int64_t qd = (int64_t) g_.n_head * g_.head_dim, ld = s.qkv.rows;
     const int H = g_.idx_heads;
     const float scale = 1.0f / std::sqrt((float) g_.head_dim);
     const bool use_q8 = !prompt_rows(rows);
     const size_t q8_row_bytes = (size_t) g_.n_head * (size_t) (g_.head_dim / 32) * 36;
+    const auto ta0 = hprof ? hclk::now() : hclk::time_point{};
     const auto attend = [&](const SdsaCache& sc, int row0, int nrows, int64_t kb) {
         const int pass = (int) std::max<int64_t>(1, std::min<int64_t>(w.pass, w.score_cap / std::max<int64_t>(kb, 1)));
         for (int r0 = row0; r0 < row0 + nrows; r0 += pass) {   // the scores' scratch holds a pass
@@ -252,7 +282,16 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
         sdsa_attend_q8_1(w.proj, ld, pos, w.sel, rows, g_.n_head, g_.top_k, scale, c0, most, w.attn_scr, w.xq, stream_,
                          m_.batch().row_kv + (size_t) (state == kMtpState ? g_.sdsa_layers() : state) * kBatchCap);
     }
+    if (hprof) {
+        cudaStreamSynchronize(stream_);
+        hp.c_sdsa_attn_ms += std::chrono::duration<double, std::milli>(hclk::now() - ta0).count();
+    }
+    const auto ts1 = hprof ? hclk::now() : hclk::time_point{};
     mx8(w, s.out, w.att, rows, out, !use_q8);
+    if (hprof) {
+        cudaStreamSynchronize(stream_);
+        hp.c_sdsa_gemm_ms += std::chrono::duration<double, std::milli>(hclk::now() - ts1).count();
+    }
 }
 
 // The routed experts of the rows' inputs `x` (normed) into `out`: the router, the latent projection, the experts on the

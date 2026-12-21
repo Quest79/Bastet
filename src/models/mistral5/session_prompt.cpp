@@ -9,6 +9,8 @@
 #include "models/mistral5/prompt.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <cstdlib>
 #include <cstring>
 
 namespace basalt::models::mistral5 {
@@ -125,25 +127,84 @@ bool Session::hybrid_prefill(const int32_t* tokens, const float* embeds, int& T,
     const int E = g_.n_embd, LT = g_.n_latent, K = g_.n_used;
     const int R = prompt_->hybrid_micro_rows();
     Work& w = prompt_->work();
+    using clk = std::chrono::steady_clock;
+    auto& prof = prompt_->hybrid_prof();
+    prof = PromptPath::HybridProf{};
+    prof.on = std::getenv("BASALT_HYBRID_PROF") != nullptr;
+    const auto t_pass0 = prof.on ? clk::now() : clk::time_point{};
     const auto load_s = [&](int r0, int n) -> float* {
-        if (float* d = prompt_->hybrid_streams_dev(r0)) return d;
         prompt_->hybrid_load_streams(r0, n, w.streams, stream_);
         return w.streams;
     };
     const auto store_s = [&](int r0, int n, const float* src) {
-        if (!prompt_->hybrid_streams_dev(r0)) prompt_->hybrid_store_streams(r0, n, src, stream_);
+        prompt_->hybrid_store_streams(r0, n, src, stream_);
+    };
+    const auto run_gdp_rows = [&](const BlockWeights& b, bool record_c_gdp) {
+        const int64_t P = b.gdp.in.rows;
+        const int gdp_mb = prompt_->hybrid_can_batch_mx(b.gdp.in, T, 512) ? 512 : 0;
+        if (gdp_mb > 0) {
+            float* x_buf = prompt_->hybrid_lat();
+            float* proj_buf = x_buf + (size_t) gdp_mb * E;
+            for (int b0 = 0; b0 < T; b0 += gdp_mb) {
+                const int bn = std::min(gdp_mb, T - b0);
+                const auto tc0 = (prof.on && record_c_gdp) ? clk::now() : clk::time_point{};
+                const auto tg0 = prof.on ? clk::now() : clk::time_point{};
+                for (int r0 = 0; r0 < bn; r0 += R) {
+                    const int n = std::min(R, bn - r0);
+                    float* sr = load_s(b0 + r0, n);
+                    const StreamRead rda{b.attn.read, b.attn_norm, x_buf + (size_t) r0 * E, nullptr};
+                    stream_step(sr, nullptr, nullptr, nullptr, nullptr, g_.max_forget, &rda, 1, g_.rms_eps, n, E, stream_);
+                }
+                prompt_->hybrid_mx_batched(b.gdp.in, x_buf, bn, proj_buf, stream_);
+                if (prof.on) {
+                    cudaStreamSynchronize(stream_);
+                    prof.c_gdp_gemm_ms += std::chrono::duration<double, std::milli>(clk::now() - tg0).count();
+                }
+                for (int r0 = 0; r0 < bn; r0 += R) {
+                    const int n = std::min(R, bn - r0);
+                    gdp(w, b, n, false, false, x_buf + (size_t) r0 * E, proj_buf + (size_t) r0 * P);
+                    float* sr = load_s(b0 + r0, n);
+                    stream_step(sr, w.upd, nullptr, b.attn.write, b.attn.retain, g_.max_forget, nullptr, 0, g_.rms_eps,
+                                n, E, stream_);
+                    store_s(b0 + r0, n, sr);
+                }
+                if (prof.on && record_c_gdp) {
+                    cudaStreamSynchronize(stream_);
+                    const double ms = std::chrono::duration<double, std::milli>(clk::now() - tc0).count();
+                    prof.c_mixer_ms += ms;
+                    prof.c_gdp_ms += ms;
+                }
+            }
+            return;
+        }
+        for (int r0 = 0; r0 < T; r0 += R) {
+            const int n = std::min(R, T - r0);
+            const auto tc0 = (prof.on && record_c_gdp) ? clk::now() : clk::time_point{};
+            float* sr = load_s(r0, n);
+            const StreamRead rda{b.attn.read, b.attn_norm, w.xa, nullptr};
+            stream_step(sr, nullptr, nullptr, nullptr, nullptr, g_.max_forget, &rda, 1, g_.rms_eps, n, E, stream_);
+            gdp(w, b, n, false, false);
+            stream_step(sr, w.upd, nullptr, b.attn.write, b.attn.retain, g_.max_forget, nullptr, 0, g_.rms_eps, n, E,
+                        stream_);
+            store_s(r0, n, sr);
+            if (prof.on && record_c_gdp) {
+                cudaStreamSynchronize(stream_);
+                const double ms = std::chrono::duration<double, std::milli>(clk::now() - tc0).count();
+                prof.c_mixer_ms += ms;
+                prof.c_gdp_ms += ms;
+            }
+        }
     };
     try {
         for (int r0 = 0; r0 < T; r0 += R) {
             const int n = std::min(R, T - r0);
-            float* s_dst = prompt_->hybrid_streams_dev(r0) ? prompt_->hybrid_streams_dev(r0) : w.streams;
             if (embeds) {
                 cudaMemcpyAsync(w.hn, embeds + (size_t) r0 * E, (size_t) n * E * 4, cudaMemcpyHostToDevice, stream_);
-                replicate_streams(w.hn, n, E, s_dst, stream_);
+                replicate_streams(w.hn, n, E, w.streams, stream_);
             } else {
-                m_.embed_chunk_streams(tokens ? tokens + r0 : nullptr, n, s_dst, stream_);
+                m_.embed_chunk_streams(tokens ? tokens + r0 : nullptr, n, w.streams, stream_);
             }
-            store_s(r0, n, s_dst);
+            store_s(r0, n, w.streams);
         }
         const auto& blocks = m_.blocks();
         bool stopped = false;
@@ -157,37 +218,84 @@ bool Session::hybrid_prefill(const int32_t* tokens, const float* embeds, int& T,
             }
             const BlockWeights& b = blocks[bi];
             if (b.b.kind == Kind::Mlp) {
-                for (int r0 = 0; r0 < T; r0 += R) {
-                    const int n = std::min(R, T - r0);
-                    float* sr = load_s(r0, n);
-                    const StreamRead rd{b.ffn.read, b.ffn_norm, w.xf, nullptr};
-                    stream_step(sr, nullptr, nullptr, nullptr, nullptr, g_.max_forget, &rd, 1, g_.rms_eps, n, E, stream_);
-                    prompt_->mlp(b.up, b.down, w.xf, n, w.upd, stream_);
-                    stream_step(sr, w.upd, nullptr, b.ffn.write, b.ffn.retain, g_.max_forget, nullptr, 0, g_.rms_eps, n, E,
-                                stream_);
-                    store_s(r0, n, sr);
+                const auto tn0 = prof.on ? clk::now() : clk::time_point{};
+                prompt_->hybrid_cache_begin();
+                prompt_->hybrid_cache_mx(b.up, stream_);
+                prompt_->hybrid_cache_mx(b.down, stream_);
+                const int mb = prompt_->hybrid_batch_mlp_cap(b.up, b.down, T);
+                if (mb > 0) {
+                    float* x_buf = prompt_->hybrid_lat();
+                    float* y_buf = x_buf + (size_t) mb * E;
+                    for (int b0 = 0; b0 < T; b0 += mb) {
+                        const int bn = std::min(mb, T - b0);
+                        for (int r0 = 0; r0 < bn; r0 += R) {
+                            const int n = std::min(R, bn - r0);
+                            float* sr = load_s(b0 + r0, n);
+                            const StreamRead rd{b.ffn.read, b.ffn_norm, x_buf + (size_t) r0 * E, nullptr};
+                            stream_step(sr, nullptr, nullptr, nullptr, nullptr, g_.max_forget, &rd, 1, g_.rms_eps, n, E,
+                                        stream_);
+                        }
+                        prompt_->hybrid_mlp_batched(b.up, b.down, x_buf, bn, y_buf, stream_);
+                        for (int r0 = 0; r0 < bn; r0 += R) {
+                            const int n = std::min(R, bn - r0);
+                            float* sr = load_s(b0 + r0, n);
+                            stream_step(sr, y_buf + (size_t) r0 * E, nullptr, b.ffn.write, b.ffn.retain, g_.max_forget,
+                                        nullptr, 0, g_.rms_eps, n, E, stream_);
+                            store_s(b0 + r0, n, sr);
+                        }
+                    }
+                } else {
+                    for (int r0 = 0; r0 < T; r0 += R) {
+                        const int n = std::min(R, T - r0);
+                        float* sr = load_s(r0, n);
+                        const StreamRead rd{b.ffn.read, b.ffn_norm, w.xf, nullptr};
+                        stream_step(sr, nullptr, nullptr, nullptr, nullptr, g_.max_forget, &rd, 1, g_.rms_eps, n, E,
+                                    stream_);
+                        prompt_->mlp(b.up, b.down, w.xf, n, w.upd, stream_);
+                        stream_step(sr, w.upd, nullptr, b.ffn.write, b.ffn.retain, g_.max_forget, nullptr, 0, g_.rms_eps,
+                                    n, E, stream_);
+                        store_s(r0, n, sr);
+                    }
+                }
+                if (prof.on) {
+                    cudaStreamSynchronize(stream_);
+                    prof.non_moe_ms += std::chrono::duration<double, std::milli>(clk::now() - tn0).count();
                 }
                 continue;
             }
             if (b.moe.layer < 0) {
-                for (int r0 = 0; r0 < T; r0 += R) {
-                    const int n = std::min(R, T - r0);
-                    float* sr = load_s(r0, n);
-                    const StreamRead rd{b.attn.read, b.attn_norm, w.xa, nullptr};
-                    stream_step(sr, nullptr, nullptr, nullptr, nullptr, g_.max_forget, &rd, 1, g_.rms_eps, n, E, stream_);
-                    if (b.b.kind == Kind::Gdp) gdp(w, b, n, false, false);
-                    else {
+                const auto tn0 = prof.on ? clk::now() : clk::time_point{};
+                prompt_->hybrid_cache_begin();
+                if (b.b.kind == Kind::Gdp) {
+                    if (prompt_->hybrid_cache_mx(b.gdp.in, stream_))
+                        prompt_->hybrid_cache_mx(b.gdp.out, stream_);
+                    run_gdp_rows(b, false);
+                } else {
+                    prompt_->hybrid_cache_mx(b.sdsa.qkv, stream_);
+                    prompt_->hybrid_cache_mx(b.sdsa.out, stream_);
+                    prompt_->hybrid_cache_mx(b.sdsa.idx_q, stream_);
+                    for (int r0 = 0; r0 < T; r0 += R) {
+                        const int n = std::min(R, T - r0);
+                        float* sr = load_s(r0, n);
+                        const StreamRead rd{b.attn.read, b.attn_norm, w.xa, nullptr};
+                        stream_step(sr, nullptr, nullptr, nullptr, nullptr, g_.max_forget, &rd, 1, g_.rms_eps, n, E,
+                                    stream_);
                         prompt_->stage(nullptr, n, pos0 + r0, stream_);
                         sdsa(w, b.sdsa, caches_[(size_t) b.state], w.xa, n, w.io + w.R, keys_of(pos0 + r0 + n - 1), w.upd,
                              false, b.state);
+                        stream_step(sr, w.upd, nullptr, b.attn.write, b.attn.retain, g_.max_forget, nullptr, 0, g_.rms_eps,
+                                    n, E, stream_);
+                        store_s(r0, n, sr);
                     }
-                    stream_step(sr, w.upd, nullptr, b.attn.write, b.attn.retain, g_.max_forget, nullptr, 0, g_.rms_eps, n, E,
-                                stream_);
-                    store_s(r0, n, sr);
+                }
+                if (prof.on) {
+                    cudaStreamSynchronize(stream_);
+                    prof.non_moe_ms += std::chrono::duration<double, std::milli>(clk::now() - tn0).count();
                 }
                 continue;
             }
             // Phase A: route and project all T tokens into latent space.
+            const auto ta0 = prof.on ? clk::now() : clk::time_point{};
             bk::RouterArgs ra;
             ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = K, ra.weight_scale = g_.routed_scale;
             ra.gate = bk::RouterGate::Sigmoid;
@@ -201,32 +309,133 @@ bool Session::hybrid_prefill(const int32_t* tokens, const float* embeds, int& T,
                                prompt_->hybrid_ids() + (size_t) r0 * K, prompt_->hybrid_rw() + (size_t) r0 * K,
                                prompt_->hybrid_lat() + (size_t) r0 * LT, stream_);
             }
+            if (prof.on) {
+                cudaStreamSynchronize(stream_);
+                prof.phase_a_ms += std::chrono::duration<double, std::milli>(clk::now() - ta0).count();
+            }
             // Phase B: one double-buffered sweep of layer b.moe.layer's experts over all T tokens.
             prompt_->hybrid_experts(b.moe.layer, prompt_->hybrid_lat(), prompt_->hybrid_ids(), prompt_->hybrid_rw(), T,
                                     prompt_->hybrid_sum_lat(), stream_);
-            // Phase C: mixer, shared expert, combine routed experts, update residual streams.
-            for (int r0 = 0; r0 < T; r0 += R) {
-                const int n = std::min(R, T - r0);
-                float* sr = load_s(r0, n);
-                const StreamRead rda{b.attn.read, b.attn_norm, w.xa, nullptr};
-                stream_step(sr, nullptr, nullptr, nullptr, nullptr, g_.max_forget, &rda, 1, g_.rms_eps, n, E, stream_);
-                if (b.b.kind == Kind::Gdp) gdp(w, b, n, false, false);
-                else {
+            // Phase C1: mixer (weights cached once in hy_q2mx_buf_ instead of re-dequantized per micro-batch).
+            prompt_->hybrid_cache_begin();
+            if (b.b.kind == Kind::Gdp) {
+                if (prompt_->hybrid_cache_mx(b.gdp.in, stream_))
+                    prompt_->hybrid_cache_mx(b.gdp.out, stream_);
+                run_gdp_rows(b, true);
+            } else {
+                prompt_->hybrid_cache_mx(b.sdsa.qkv, stream_);
+                prompt_->hybrid_cache_mx(b.sdsa.out, stream_);
+                prompt_->hybrid_cache_mx(b.sdsa.idx_q, stream_);
+                for (int r0 = 0; r0 < T; r0 += R) {
+                    const int n = std::min(R, T - r0);
+                    const auto tc0 = prof.on ? clk::now() : clk::time_point{};
+                    float* sr = load_s(r0, n);
+                    const StreamRead rda{b.attn.read, b.attn_norm, w.xa, nullptr};
+                    stream_step(sr, nullptr, nullptr, nullptr, nullptr, g_.max_forget, &rda, 1, g_.rms_eps, n, E, stream_);
                     prompt_->stage(nullptr, n, pos0 + r0, stream_);
                     sdsa(w, b.sdsa, caches_[(size_t) b.state], w.xa, n, w.io + w.R, keys_of(pos0 + r0 + n - 1), w.upd,
                          false, b.state);
+                    stream_step(sr, w.upd, nullptr, b.attn.write, b.attn.retain, g_.max_forget, nullptr, 0, g_.rms_eps, n, E,
+                                stream_);
+                    store_s(r0, n, sr);
+                    if (prof.on) {
+                        cudaStreamSynchronize(stream_);
+                        const double ms = std::chrono::duration<double, std::milli>(clk::now() - tc0).count();
+                        prof.c_mixer_ms += ms;
+                        prof.c_sdsa_ms += ms;
+                    }
                 }
-                const StreamRead rdf{b.ffn.read, b.ffn_norm, w.xf, nullptr};
-                stream_step(sr, w.upd, nullptr, b.attn.write, b.attn.retain, g_.max_forget, &rdf, 1, g_.rms_eps, n, E,
-                            stream_);
-                shared_expert(w, b.moe, w.xf, n, w.upd, false);
-                rms_norm_rows(prompt_->hybrid_sum_lat() + (size_t) r0 * LT, n, LT, b.moe.lat_norm, g_.rms_eps, w.latn,
-                              stream_);
-                prompt_->bf16(b.moe.lat_up.w, E, LT, w.latn, n, w.routed, E, stream_);
-                stream_step(sr, w.upd, w.routed, b.ffn.write, b.ffn.retain, g_.max_forget, nullptr, 0, g_.rms_eps, n, E,
-                            stream_);
-                store_s(r0, n, sr);
             }
+            // Phase C2: shared expert (cached once & batched across mb rows using idle hy_lat_ / sb_xq_h_) + lat_up.
+            prompt_->hybrid_cache_begin();
+            prompt_->hybrid_cache_mx(b.moe.sh_up, stream_);
+            prompt_->hybrid_cache_mx(b.moe.sh_down, stream_);
+            const int sh_mb = prompt_->hybrid_batch_mlp_cap(b.moe.sh_up, b.moe.sh_down, T);
+            if (sh_mb > 0) {
+                float* x_buf = prompt_->hybrid_lat();
+                float* y_buf = x_buf + (size_t) sh_mb * E;
+                for (int b0 = 0; b0 < T; b0 += sh_mb) {
+                    const int bn = std::min(sh_mb, T - b0);
+                    const auto ts0 = prof.on ? clk::now() : clk::time_point{};
+                    for (int r0 = 0; r0 < bn; r0 += R) {
+                        const int n = std::min(R, bn - r0);
+                        float* sr = load_s(b0 + r0, n);
+                        const StreamRead rdf{b.ffn.read, b.ffn_norm, x_buf + (size_t) r0 * E, nullptr};
+                        stream_step(sr, nullptr, nullptr, nullptr, nullptr, g_.max_forget, &rdf, 1, g_.rms_eps, n, E,
+                                    stream_);
+                    }
+                    prompt_->hybrid_mlp_batched(b.moe.sh_up, b.moe.sh_down, x_buf, bn, y_buf, stream_);
+                    if (prof.on) {
+                        cudaStreamSynchronize(stream_);
+                        prof.c_shared_ms += std::chrono::duration<double, std::milli>(clk::now() - ts0).count();
+                    }
+                    const auto tl0 = prof.on ? clk::now() : clk::time_point{};
+                    const int l_step = (sh_mb >= 1024 && (uint64_t) 1024 * (LT + E) <= (uint64_t) sh_mb * E) ? 1024 : 0;
+                    if (l_step > 0 && prompt_->hybrid_sb_xq_h()) {
+                        uint16_t* xb_tmp = static_cast<uint16_t*>(prompt_->hybrid_sb_xq_h());
+                        for (int l0 = 0; l0 < bn; l0 += l_step) {
+                            const int ln = std::min(l_step, bn - l0);
+                            float* latn_buf = x_buf;
+                            float* routed_buf = x_buf + (size_t) ln * LT;
+                            rms_norm_rows(prompt_->hybrid_sum_lat() + (size_t) (b0 + l0) * LT, ln, LT, b.moe.lat_norm,
+                                          g_.rms_eps, latn_buf, stream_);
+                            prompt_->bf16_tmp(b.moe.lat_up.w, E, LT, latn_buf, ln, routed_buf, E, xb_tmp, stream_);
+                            for (int r0 = 0; r0 < ln; r0 += R) {
+                                const int n = std::min(R, ln - r0);
+                                float* sr = load_s(b0 + l0 + r0, n);
+                                stream_step(sr, y_buf + (size_t) (l0 + r0) * E, routed_buf + (size_t) r0 * E,
+                                            b.ffn.write, b.ffn.retain, g_.max_forget, nullptr, 0, g_.rms_eps, n, E,
+                                            stream_);
+                                store_s(b0 + l0 + r0, n, sr);
+                            }
+                        }
+                    } else {
+                        for (int r0 = 0; r0 < bn; r0 += R) {
+                            const int n = std::min(R, bn - r0);
+                            float* sr = load_s(b0 + r0, n);
+                            rms_norm_rows(prompt_->hybrid_sum_lat() + (size_t) (b0 + r0) * LT, n, LT, b.moe.lat_norm,
+                                          g_.rms_eps, w.latn, stream_);
+                            prompt_->bf16(b.moe.lat_up.w, E, LT, w.latn, n, w.routed, E, stream_);
+                            stream_step(sr, y_buf + (size_t) r0 * E, w.routed, b.ffn.write, b.ffn.retain, g_.max_forget,
+                                        nullptr, 0, g_.rms_eps, n, E, stream_);
+                            store_s(b0 + r0, n, sr);
+                        }
+                    }
+                    if (prof.on) {
+                        cudaStreamSynchronize(stream_);
+                        prof.c_latup_ms += std::chrono::duration<double, std::milli>(clk::now() - tl0).count();
+                    }
+                }
+            } else {
+                for (int r0 = 0; r0 < T; r0 += R) {
+                    const int n = std::min(R, T - r0);
+                    float* sr = load_s(r0, n);
+                    const StreamRead rdf{b.ffn.read, b.ffn_norm, w.xf, nullptr};
+                    stream_step(sr, nullptr, nullptr, nullptr, nullptr, g_.max_forget, &rdf, 1, g_.rms_eps, n, E,
+                                stream_);
+                    const auto ts0 = prof.on ? clk::now() : clk::time_point{};
+                    shared_expert(w, b.moe, w.xf, n, w.upd, false);
+                    if (prof.on) {
+                        cudaStreamSynchronize(stream_);
+                        prof.c_shared_ms += std::chrono::duration<double, std::milli>(clk::now() - ts0).count();
+                    }
+                    const auto tl0 = prof.on ? clk::now() : clk::time_point{};
+                    rms_norm_rows(prompt_->hybrid_sum_lat() + (size_t) r0 * LT, n, LT, b.moe.lat_norm, g_.rms_eps,
+                                  w.latn, stream_);
+                    prompt_->bf16(b.moe.lat_up.w, E, LT, w.latn, n, w.routed, E, stream_);
+                    stream_step(sr, w.upd, w.routed, b.ffn.write, b.ffn.retain, g_.max_forget, nullptr, 0, g_.rms_eps,
+                                n, E, stream_);
+                    store_s(r0, n, sr);
+                    if (prof.on) {
+                        cudaStreamSynchronize(stream_);
+                        prof.c_latup_ms += std::chrono::duration<double, std::milli>(clk::now() - tl0).count();
+                    }
+                }
+            }
+        }
+        if (prof.on) {
+            cudaStreamSynchronize(stream_);
+            prompt_->hybrid_prof_log(T, std::chrono::duration<double, std::milli>(clk::now() - t_pass0).count());
         }
         if (stopped) {
             cudaStreamSynchronize(stream_);
@@ -309,11 +518,12 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         // short tail that waits for a whole sweep of the staging
         const int left = r.n_tokens - t0;
         // Keep a short final read on the same window kernels as a single-chunk pass.
-        const int tail = left % PromptPath::kMaxChunk;
+        const int max_c = prompt_->max_chunk();
+        const int tail = left % max_c;
         const int bulk = left > tail && tail <= chunk_from() ? left - tail : left;
-        const int chunks = (bulk + PromptPath::kMaxChunk - 1) / PromptPath::kMaxChunk;
+        const int chunks = (bulk + max_c - 1) / max_c;
         const int passes_left = (chunks + prompt_->pass_limit() - 1) / prompt_->pass_limit();
-        int n = std::min(bulk, (chunks + passes_left - 1) / passes_left * PromptPath::kMaxChunk);
+        int n = std::min(bulk, (chunks + passes_left - 1) / passes_left * max_c);
         if (t0 > 0 && !settle(at, err)) return {model::Status::Error, "mistral5: " + err};
         if (!prefill_step(r.tokens + t0, nullptr, n, at, windows, err)) return {model::Status::Error, "mistral5: " + err};
         if (n == 0) break;   // a stop inside the pass: its rows are not in

@@ -77,6 +77,14 @@ void row_l2_norms(const float* x, int rows, int width, float* out, void* stream)
 /// lo[i] = bf16(x[i] - hi[i]) in place over hi[i] = bf16(x[i]): x's BF16 split hi + lo (about 16 significant bits), for
 /// products of FP32 rows on the BF16 tensor cores at near-FP32 precision.
 void bf16_lo(const float* x, uint16_t* hi_lo, int64_t n, void* stream);
+/// Convert n FP32 values to BF16 (round-to-nearest-even) and back.
+void f32_to_bf16(const float* x, uint16_t* y, int64_t n, void* stream);
+void bf16_to_f32(const uint16_t* x, float* y, int64_t n, void* stream);
+/// Batch-convert `n_exp` Q2_K blobs (`n_q2_blocks` blocks of 256 values each = 84 B -> 2x132 B MXFP8) into MXFP8 buffers.
+void dequant_q2k_to_mxfp8_batch(const uint8_t* const* src_ptrs, uint8_t* const* dst_ptrs, int n_exp,
+                                int64_t n_q2_blocks, void* stream);
+/// Convert `n_mx_blocks` (128 values = 4x18 B IQ4_NL -> 132 B MXFP8) contiguously into `dst`.
+void dequant_iq4nl_to_mxfp8(const uint8_t* src, uint8_t* dst, int64_t n_mx_blocks, void* stream);
 /// out[r] = [rms(e[r]) * we | rms(h[r]) * wh]: the MTP block's input before its projection (e, h of `width` values).
 void mtp_concat(const float* e, const float* h, const float* we, const float* wh, float eps, int rows, int width,
                 float* out, void* stream);
