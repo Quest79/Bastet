@@ -7,6 +7,7 @@
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/batch_driver.hpp"
+#include "basalt/platform/mapped_file.hpp"
 #include "basalt/spec/draft_ctx.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
 #include "models/mistral5/pack.hpp"
@@ -24,6 +25,7 @@ constexpr int64_t kDefaultContext = 32768;
 constexpr int kMaxSecondCards = 5;   // --gpu-mode peer: the experts' blocks of layers on up to five cards beside the main one
 /// MTP drafts after an anchor at most (the pack's depth caps it).
 constexpr int kMaxDrafts = 3;
+constexpr int kEmbdSlice = 256;    // max BF16 embedding rows staged per H2D slice (1.5 MiB) for prompt chunks
 // a subset draft head's spare rows (spec::DraftCtx), of which a prompt may take kDraftCtxPromptRows; the target's picks
 // are given rows kDraftCtxMin at a time
 constexpr int64_t kDraftCtxRows = 512, kDraftCtxPromptRows = 384, kDraftCtxMin = 4;
@@ -101,8 +103,10 @@ public:
     const Geometry& geo() const { return pack_.geo; }
     const std::vector<BlockWeights>& blocks() const { return blocks_; }
     const MtpWeights* mtp() const { return mtp_ ? &mtp_w_ : nullptr; }
-    const uint16_t* embedding() const { return embd_dev_; }
-    const uint16_t* embedding_host() const { return embd_host_; }   ///< null when the table is in VRAM
+    const uint16_t* embedding_row(int32_t id) const;
+    void gather_embed(const int32_t* tokens, int rows, uint16_t* host_dst) const;
+    void embed_chunk_streams(const int32_t* tokens, int rows, float* streams, void* stream) const;
+    void embed_chunk_rows(const int32_t* tokens, int rows, float* out, void* stream) const;
     const Mx8& head() const { return head_; }
     /// The MTP block's head: the rows of the draft vocabulary's tokens (draft_map: a row's token), else the whole head
     /// (draft_map null).
@@ -179,8 +183,11 @@ private:
     DenseQuant dense_quant_ = DenseQuant::Mxfp8;
     int drafts_ = 0;
     std::vector<void*> dev_;
-    uint16_t* embd_host_ = nullptr;
-    uint16_t* embd_dev_ = nullptr;
+    platform::MappedFile embd_file_;
+    const uint16_t* embd_mmap_ = nullptr;
+    uint16_t* embd_stage_h_ = nullptr;   // pinned [kEmbdSlice][E] BF16 for prompt chunks
+    uint16_t* embd_stage_d_ = nullptr;   // device [kEmbdSlice][E] BF16 for prompt chunks
+    cudaEvent_t embd_stage_ev_ = nullptr;
     Mx8 head_;
     Mx8 dhead_;
     int32_t* dmap_ = nullptr;

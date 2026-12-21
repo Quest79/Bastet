@@ -48,7 +48,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
                 cudaMemcpyAsync(w.hn, embeds + (size_t) s * R * E, (size_t) n_of(s) * E * 4, cudaMemcpyHostToDevice, stream_);
                 replicate_streams(w.hn, n_of(s), E, w.streams, stream_);
             } else {
-                embed_streams(m_.embedding(), w.io, n_of(s), E, w.streams, stream_);
+                m_.embed_chunk_streams(tokens ? tokens + (size_t) s * R : nullptr, n_of(s), w.streams, stream_);
             }
         }
         prompt_->start(stream_);
@@ -190,12 +190,8 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
     std::vector<uint16_t> raw((size_t) E);
     for (int t = 0; t < 2; ++t) {
         const int64_t id = t == 0 ? g_.img_break : g_.img_end;
-        if (const uint16_t* h = m_.embedding_host()) {
-            std::copy(h + (size_t) id * E, h + (size_t) (id + 1) * E, raw.begin());
-        } else if (core::device_copy(raw.data(), m_.embedding() + (size_t) id * E, (size_t) E * 2, cudaMemcpyDeviceToHost) !=
-                   cudaSuccess) {
-            return {model::Status::Error, "mistral5: reading the image tokens' embeddings failed"};
-        }
+        const uint16_t* h = m_.embedding_row((int32_t) id);
+        std::copy(h, h + E, raw.begin());
         float* o = t == 0 ? brk.data() : end.data();
         for (int i = 0; i < E; ++i) {
             const uint32_t u = (uint32_t) raw[(size_t) i] << 16;

@@ -228,6 +228,8 @@ BatchScratch::~BatchScratch() {
     shared.graphs.clear();
     for (void* p : bufs) cudaFree(p);
     if (io_h) cudaFreeHost(io_h);
+    if (embd_h) cudaFreeHost(embd_h);
+    if (embd_d) cudaFree(embd_d);
     if (dr.io_h) cudaFreeHost(dr.io_h);
     if (row_kv_h) cudaFreeHost(row_kv_h);
     if (gseg_h) cudaFreeHost(gseg_h);
@@ -261,6 +263,11 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int64_t context, i
     if (cudaHostAlloc((void**) &b.io_h, (size_t) kStage * 2 * rows * 4, cudaHostAllocDefault) != cudaSuccess) {
         b.io_h = nullptr;
         err = "cannot pin the batch window's staging";
+        return false;
+    }
+    if (cudaHostAlloc((void**) &b.embd_h, (size_t) kStage * rows * (size_t) g.n_embd * 2, cudaHostAllocDefault) != cudaSuccess ||
+        cudaMalloc((void**) &b.embd_d, (size_t) rows * (size_t) g.n_embd * 2) != cudaSuccess) {
+        err = "cannot allocate the batch window's embedding staging";
         return false;
     }
     if (cudaHostAlloc((void**) &b.gseg_h, (size_t) kStage * bk::kWindowSegsMax * sizeof(GdpSeg), cudaHostAllocDefault) != cudaSuccess) {
@@ -297,8 +304,15 @@ bool Mistral5Model::shared_init(std::string& err) {
         return false;
     }
     if (cudaEventCreateWithFlags(&fork_ev_, cudaEventDisableTiming) != cudaSuccess ||
-        cudaEventCreateWithFlags(&join_ev_, cudaEventDisableTiming) != cudaSuccess) {
+        cudaEventCreateWithFlags(&join_ev_, cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&embd_stage_ev_, cudaEventDisableTiming) != cudaSuccess) {
         err = "cannot create an event";
+        return false;
+    }
+    const size_t esb = (size_t) kEmbdSlice * (size_t) pack_.geo.n_embd * 2;
+    if (cudaHostAlloc((void**) &embd_stage_h_, esb, cudaHostAllocDefault) != cudaSuccess ||
+        cudaMalloc((void**) &embd_stage_d_, esb) != cudaSuccess) {
+        err = "cannot allocate the prompt embedding staging";
         return false;
     }
     prompt_ = std::make_unique<PromptPath>(*this);
@@ -361,6 +375,15 @@ bool Session::init(std::string& err) {
     pinned_.push_back(h);
     io_h_ = (int32_t*) h;
     pick_h_ = io_h_ + (size_t) kStage * 2 * kRows;
+    {
+        bool k = true;
+        embd_d_ = (uint16_t*) alloc((size_t) kRows * (size_t) g_.n_embd * 2, k);
+        if (!k || cudaHostAlloc((void**) &embd_h_, (size_t) kStage * kRows * (size_t) g_.n_embd * 2, cudaHostAllocDefault) != cudaSuccess) {
+            err = "cannot allocate the window embedding staging";
+            return false;
+        }
+        pinned_.push_back(embd_h_);
+    }
     if (m_.mtp()) {
         if (cudaHostAlloc(&h, 64 * 4 + (size_t) kMaxDrafts * bk::kLogprobStride * 4, cudaHostAllocDefault) != cudaSuccess) {
             err = "cannot pin the drafter's staging";
@@ -369,6 +392,13 @@ bool Session::init(std::string& err) {
         pinned_.push_back(h);
         ds_.io_h = (int32_t*) h;
         ds_.lp_h = (float*) h + 64;
+        bool k = true;
+        ds_.embd_d = (uint16_t*) alloc((size_t) g_.n_embd * 2, k);
+        if (!k || cudaHostAlloc((void**) &ds_.embd_h, (size_t) g_.n_embd * 2, cudaHostAllocDefault) != cudaSuccess) {
+            err = "cannot allocate the drafter embedding staging";
+            return false;
+        }
+        pinned_.push_back(ds_.embd_h);
     }
     draws_.init(g_.n_vocab, [this](size_t bytes) {
         bool k = true;

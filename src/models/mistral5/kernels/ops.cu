@@ -59,7 +59,7 @@ __global__ void __launch_bounds__(kThreads) embed_streams_kernel(const uint16_t*
                                                                   int width, int copies, float* __restrict__ out) {
     constexpr int kUnroll = 12;
     const int r = blockIdx.x;
-    const uint16_t* row = table + (size_t) tokens[r] * width;
+    const uint16_t* row = table + (size_t) (tokens ? tokens[r] : r) * width;
     float* o = out + (size_t) r * copies * width;
     for (int base = 0; base < width; base += kThreads * kUnroll) {
         uint16_t b[kUnroll];

@@ -14,6 +14,7 @@
 #include "basalt/core/ram_load.hpp"
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/core/tier_policy.hpp"
+#include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
@@ -31,6 +32,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <iterator>
 #include <sstream>
@@ -81,9 +83,52 @@ Mistral5Model::~Mistral5Model() {
     tier_.reset();
     if (tier_rows_) cudaFreeHost(tier_rows_);
     if (dctx_host_) cudaFreeHost(dctx_host_);
+    if (embd_stage_ev_) cudaEventDestroy(embd_stage_ev_);
+    if (embd_stage_h_) cudaFreeHost(embd_stage_h_);
+    if (embd_stage_d_) cudaFree(embd_stage_d_);
     for (void* p : dev_) cudaFree(p);
-    if (embd_host_) cudaFreeHost(embd_host_);
+    embd_file_.reset();
+    embd_mmap_ = nullptr;
     if (fd_ >= 0) platform::close_fd(fd_);
+}
+
+const uint16_t* Mistral5Model::embedding_row(int32_t id) const {
+    const int32_t clamped = id < 0 ? 0 : (id >= pack_.geo.n_vocab ? pack_.geo.n_vocab - 1 : id);
+    return embd_mmap_ + (size_t) clamped * (size_t) pack_.geo.n_embd;
+}
+
+void Mistral5Model::gather_embed(const int32_t* tokens, int rows, uint16_t* host_dst) const {
+    if (!tokens || rows <= 0) return;
+    const int E = pack_.geo.n_embd;
+    const size_t rb = (size_t) E * 2;
+    for (int i = 0; i < rows; ++i)
+        std::memcpy(host_dst + (size_t) i * E, embedding_row(tokens[i]), rb);
+}
+
+void Mistral5Model::embed_chunk_streams(const int32_t* tokens, int rows, float* streams, void* stream) const {
+    const int E = pack_.geo.n_embd;
+    const cudaStream_t s = (cudaStream_t) stream;
+    for (int r0 = 0; r0 < rows; r0 += kEmbdSlice) {
+        const int n = std::min(kEmbdSlice, rows - r0);
+        core::window_sync::host_sync(embd_stage_ev_);
+        gather_embed(tokens ? tokens + r0 : nullptr, n, embd_stage_h_);
+        cudaMemcpyAsync(embd_stage_d_, embd_stage_h_, (size_t) n * (size_t) E * 2, cudaMemcpyHostToDevice, s);
+        embed_streams(embd_stage_d_, nullptr, n, E, streams + (size_t) r0 * kStreams * E, s);
+        cudaEventRecord(embd_stage_ev_, s);
+    }
+}
+
+void Mistral5Model::embed_chunk_rows(const int32_t* tokens, int rows, float* out, void* stream) const {
+    const int E = pack_.geo.n_embd;
+    const cudaStream_t s = (cudaStream_t) stream;
+    for (int r0 = 0; r0 < rows; r0 += kEmbdSlice) {
+        const int n = std::min(kEmbdSlice, rows - r0);
+        core::window_sync::host_sync(embd_stage_ev_);
+        gather_embed(tokens ? tokens + r0 : nullptr, n, embd_stage_h_);
+        cudaMemcpyAsync(embd_stage_d_, embd_stage_h_, (size_t) n * (size_t) E * 2, cudaMemcpyHostToDevice, s);
+        embed_rows(embd_stage_d_, nullptr, n, E, out + (size_t) r0 * E, s);
+        cudaEventRecord(embd_stage_ev_, s);
+    }
 }
 
 model::PeerHooks* Mistral5Model::peer() const { return tier_.get(); }
@@ -334,21 +379,15 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     const int file = reads.file_fd(fd_);
     const int64_t E = g.n_embd, V = g.n_vocab;
 
-    // the token embedding: BF16 rows in mapped host memory, gathered by the card (in VRAM when host pinning fails)
+    // the token embedding: read-only file mapping (0 GiB pinned/charged against RAM); only the rows a call touches
+    // are copied (6 KiB/row) through tiny staging buffers, freeing 1.50 GiB of RAM and host-VMM pin budget.
     {
         const TensorRef* t = pack_.find("token_embd");
         if (!t || t->type != kTypeBF16 || t->bytes != (uint64_t) V * E * 2) return fail("token_embd is not BF16 [n_vocab][n_embd]");
-        core::LoadItem it;
-        it.file = file;
-        it.off = t->offset;
-        it.bytes = t->bytes;
-        core::MappedTable embd;
-        if (!core::alloc_mapped_or_vram(t->bytes, it, "basalt mistral5", "the token embedding",
-                                        [&](uint64_t b) { return device_buf(b); }, embd, err))
-            return fail(err);
-        embd_host_ = static_cast<uint16_t*>(embd.host);
-        embd_dev_ = static_cast<uint16_t*>(embd.dev);
-        reads.add(it);
+        std::optional<platform::MappedFile> mf = platform::MappedFile::open_ro(path, &err, {t->offset, t->bytes, false});
+        if (!mf) return fail(err);
+        embd_file_ = std::move(*mf);
+        embd_mmap_ = reinterpret_cast<const uint16_t*>(embd_file_.data());
     }
     if (!mx8("output", V, E, reads, file, head_, err, false) || !(output_norm_ = small("output_norm", (uint64_t) E, reads, file, err)) ||
         !(readout_ = small("readout", kStreams, reads, file, err)))
@@ -522,10 +561,10 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     for (const core::ExpertTier::CardSlots& c : tier_->slots_by_card()) on_card += c.bytes;
     const int layers = (int) pack_.experts.size();
     basalt::log::info("basalt mistral5", "weights: %.2f GiB on the card, experts (MXFP4) %.2f GiB on the cards (%lld of %d a layer), "
-                      "%.2f GiB in RAM, embedding %.2f GiB in %s; context %lld, %s KV%s",
+                      "%.2f GiB in RAM, embedding %.2f GiB mmap (0 RAM pinned); context %lld, %s KV%s",
                       (double) weight_bytes_ / (double) kGiB, (double) on_card / (double) kGiB,
                       (long long) (tier_->gpu_slots() / layers), g.n_expert, (double) tier_->ram_bytes() / (double) kGiB,
-                      (double) V * E * 2 / (double) kGiB, embd_host_ ? "RAM" : "VRAM", (long long) ctx_,
+                      (double) V * E * 2 / (double) kGiB, (long long) ctx_,
                       kv_ == KvFmt::Fp8 ? "fp8" : "int8", mtp_ ? (", MTP drafts " + std::to_string(drafts_)).c_str() : "");
     return {};
 }

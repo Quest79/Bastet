@@ -77,6 +77,8 @@ struct Drafts {
     int32_t* io = nullptr;      // [0] the first step's position, [1] its token, [2..] each draft
     int32_t* io_h = nullptr;    // pinned
     float* lp_h = nullptr;      // pinned
+    uint16_t* embd_h = nullptr; // pinned [E] BF16 for the current draft step
+    uint16_t* embd_d = nullptr; // device [E] BF16 for the current draft step
     std::map<uint64_t, core::CapturedGraph> graphs;
     std::set<uint64_t> direct;
     int pending = 0;
@@ -92,6 +94,8 @@ struct BatchScratch {
     Work w;
     float* logits = nullptr;      // [rows][V]
     int32_t* io_h = nullptr;      // pinned [kStage][2][rows]
+    uint16_t* embd_h = nullptr;   // pinned [kStage][rows][E] BF16
+    uint16_t* embd_d = nullptr;   // device [rows][E] BF16
     /// The slots' drafts in one chain (draft_batch), a row a slot, on w and the logits: each step's positions, tokens and
     /// picks [2 kMaxDrafts + 1][slots] (and their pinned staging), the first step's states, the block's rows, the picks' log
     /// probabilities [kMaxDrafts][slots][kLogprobStride].
@@ -249,9 +253,10 @@ private:
     // session_mtp.cpp
     bool mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, const float* h, std::string& err);
     void draft_chain(int n, int64_t keys);
+    void draft_step(int j, int64_t keys);
+    void draft_row_step(int rows, int j, int64_t keys);
     /// The checks before a chain of `n` drafts at `pos` (its state settled to pos): the drafts it can make (0: none).
     model::Result draft_ready(int64_t pos, int& n);
-    void draft_rows(int rows, int n, int64_t keys);
 
     Mistral5Model& m_;
     const Geometry& g_;
@@ -288,6 +293,7 @@ private:
     int64_t mtp_next_ = 0;                   // the MTP's caches hold the positions before it; h_last_ is the row before it
     Drafts ds_;
     int32_t *pick_ = nullptr, *pick_h_ = nullptr, *io_h_ = nullptr;
+    uint16_t *embd_h_ = nullptr, *embd_d_ = nullptr;
     cudaEvent_t stage_ev_[kStage] = {};
     uint64_t stage_n_ = 0;
     std::vector<int32_t> hist_;

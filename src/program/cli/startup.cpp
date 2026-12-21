@@ -16,6 +16,7 @@
 #include "basalt/program/model_registry.hpp"
 #include "basalt/program/options.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -191,8 +192,9 @@ std::optional<int> prepare_model_process(const CommonOptions& o) {
         usage();
         return 2;
     }
-    // a load that exhausts the RAM ends here instead of swapping the machine to a halt; stopped at READY
-    if (o.serve) basalt::platform::start_memory_watchdog(1ull << 30);
+    // a load that exhausts the RAM ends here instead of swapping the machine to a halt; stopped at READY.
+    // Honor a smaller --ram-reserve-mib (capped at 1 GiB so the 2 GiB default stays unchanged).
+    if (o.serve) basalt::platform::start_memory_watchdog(std::min<uint64_t>(1ull << 30, basalt::platform::ram_reserve()));
     // the serve protocol's pipes carry bytes, so its newlines are the engine's own
     if (o.serve) basalt::platform::set_stdio_binary();
     return std::nullopt;

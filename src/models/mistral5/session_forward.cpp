@@ -31,6 +31,11 @@ void Session::stage(Work& w, const int32_t* tokens, int rows, int64_t pos0) {
         io[w.R + i] = (int32_t) (pos0 + i);
     }
     cudaMemcpyAsync(w.io, io, (size_t) 2 * w.R * 4, cudaMemcpyHostToDevice, stream_);
+    if (tokens) {
+        uint16_t* eh = embd_h_ + (size_t) slot * kRows * (size_t) g_.n_embd;
+        m_.gather_embed(tokens, rows, eh);
+        cudaMemcpyAsync(embd_d_, eh, (size_t) rows * (size_t) g_.n_embd * 2, cudaMemcpyHostToDevice, stream_);
+    }
     cudaEventRecord(stage_ev_[slot], stream_);
 }
 
@@ -63,13 +68,13 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
             if (it != graphs_.end()) {
                 ok = it->second.launch(stream_, err);
             } else if (direct_.insert(key).second || nocapture_.count(key) != 0) {   // a shape's first window runs direct, as does one whose graph found no device memory
-                embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
+                embed_streams(embd_d_, nullptr, rows, g_.n_embd, w_.streams, stream_);
                 body(w_, rows, head, keys, true);
             } else {
                 core::CapturedGraph gr;
                 ok = gr.begin(stream_, err);
                 if (ok) {
-                    embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
+                    embed_streams(embd_d_, nullptr, rows, g_.n_embd, w_.streams, stream_);
                     body(w_, rows, head, keys, true);
                     ok = gr.end(stream_, err) && gr.launch(stream_, err);
                 }
@@ -80,7 +85,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
                     err.clear();
                     graphs_.clear();
                     nocapture_.insert(key);
-                    embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
+                    embed_streams(embd_d_, nullptr, rows, g_.n_embd, w_.streams, stream_);
                     body(w_, rows, head, keys, true);
                     ok = true;
                 }
