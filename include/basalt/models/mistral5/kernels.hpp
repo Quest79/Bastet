@@ -56,6 +56,20 @@ void relu2_q8_1(const float* x, float* y, void* yq, int64_t n, float cap, void* 
 /// out[r] = rms(sum_j w[r][j] e[r * k + j]) * norm (j in slot order): the routed experts' latent sum through its norm.
 void latent_combine(const float* e, const float* w, int rows, int k, int width, const float* norm, float eps, float* out,
                     void* stream);
+/// out[r] = rms(x[r]) * norm over `rows` rows of `width` floats.
+void rms_norm_rows(const float* x, int rows, int width, const float* norm, float eps, float* out, void* stream);
+/// Slice descriptor for copying active (tok, dst) pairs from a sorted MoE buffer into a compact sub-batch.
+struct PairSlice {
+    int32_t src_off;
+    int32_t dst_off;
+    int32_t len;
+};
+/// Copies `n_slices` disjoint slices from `(src_tok, src_dst)` into `(dst_tok, dst_dst)`.
+void hybrid_compact_pairs(const int32_t* src_tok, const int32_t* src_dst, const PairSlice* slices, int n_slices,
+                          int32_t* dst_tok, int32_t* dst_dst, void* stream);
+/// sum_lat[dst[p] / k] += rw[dst[p]] * sub_out[p] (atomic FP32 accumulate over `pairs` expert outputs).
+void hybrid_weighted_add(const float* sub_out, const int32_t* sub_dst, const float* rw, int pairs, int k, int width,
+                         float* sum_lat, void* stream);
 /// y = a + b over n values.
 void add(const float* a, const float* b, float* y, int64_t n, void* stream);
 /// out[r] = ||x[r]||_2 over `rows` contiguous rows of `width` fp32 values.

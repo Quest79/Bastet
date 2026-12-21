@@ -359,6 +359,16 @@ void swiglu_clamped_quantize(const float* gate, const float* up, void* xq, int d
     ck(cudaGetLastError(), "swiglu_clamped_quantize");
 }
 
+void relu2_quantize(const float* x, void* xq, int d_type, int64_t rows, int64_t n_ff, float cap, void* stream) {
+    if (rows <= 0) return;
+    if (d_type == kMxfp8) {
+        basalt::log::error("basalt", "prefill mmq: relu2_quantize does not handle MXFP8");
+        std::exit(1);
+    }
+    relu2_quantize_mmq_q8_1_cuda(x, xq, (ggml_type) d_type, n_ff, pad512(n_ff), rows, cap, (cudaStream_t) stream);
+    ck(cudaGetLastError(), "relu2_quantize");
+}
+
 void load(int t, int64_t w_rows, bool pointer_weights) {
     if (t == kMxfp8) return;   // mxfp8::run raises its shared memory at its first launch on a card
     with_type((ggml_type) t, [&](auto c) { mul_mat_q_load<decltype(c)::value>(w_rows, pointer_weights); });

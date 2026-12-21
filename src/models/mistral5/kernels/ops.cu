@@ -138,6 +138,44 @@ __global__ void __launch_bounds__(kThreads) latent_combine_kernel(const float* _
     for (int i = threadIdx.x; i < width; i += kThreads) o[i] = o[i] * inv * norm[i];
 }
 
+__global__ void __launch_bounds__(kThreads) rms_norm_rows_kernel(const float* __restrict__ x, int width,
+                                                                  const float* __restrict__ norm, float eps,
+                                                                  float* __restrict__ out) {
+    const int r = blockIdx.x;
+    const float* xi = x + (size_t) r * width;
+    float* o = out + (size_t) r * width;
+    float ss = 0.f;
+    for (int i = threadIdx.x; i < width; i += kThreads) {
+        const float v = xi[i];
+        ss += v * v;
+    }
+    const float inv = 1.0f / sqrtf(block_sum(ss) / (float) width + eps);
+    for (int i = threadIdx.x; i < width; i += kThreads) o[i] = xi[i] * inv * norm[i];
+}
+
+__global__ void hybrid_compact_pairs_kernel(const int32_t* __restrict__ src_tok, const int32_t* __restrict__ src_dst,
+                                            const PairSlice* __restrict__ slices, int32_t* __restrict__ dst_tok,
+                                            int32_t* __restrict__ dst_dst) {
+    const PairSlice s = slices[blockIdx.x];
+    for (int32_t i = (int32_t) threadIdx.x; i < s.len; i += (int32_t) blockDim.x) {
+        dst_tok[s.dst_off + i] = src_tok[s.src_off + i];
+        dst_dst[s.dst_off + i] = src_dst[s.src_off + i];
+    }
+}
+
+__global__ void hybrid_weighted_add_kernel(const float* __restrict__ sub_out, const int32_t* __restrict__ sub_dst,
+                                           const float* __restrict__ rw, int k, int width,
+                                           float* __restrict__ sum_lat) {
+    const int p = blockIdx.x;
+    const int orig = sub_dst[p];
+    const float w = rw[orig];
+    if (w == 0.0f) return;
+    const int r = orig / k;
+    const float* src = sub_out + (size_t) p * width;
+    float* dst = sum_lat + (size_t) r * width;
+    for (int i = threadIdx.x; i < width; i += blockDim.x) atomicAdd(&dst[i], w * src[i]);
+}
+
 __global__ void __launch_bounds__(kThreads) mtp_concat_kernel(const float* __restrict__ e, const float* __restrict__ h,
                                                                const float* __restrict__ we, const float* __restrict__ wh,
                                                                float eps, int width, float* __restrict__ out) {
@@ -745,6 +783,28 @@ void latent_combine(const float* e, const float* w, int rows, int k, int width, 
     bk::launch_pdl(latent_combine_kernel, dim3(rows), dim3(kThreads), 0, (cudaStream_t) stream, e, w, k, width, norm,
         eps, out);
     check("latent_combine");
+}
+
+void rms_norm_rows(const float* x, int rows, int width, const float* norm, float eps, float* out, void* stream) {
+    if (rows <= 0) return;
+    rms_norm_rows_kernel<<<dim3((unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream>>>(x, width, norm, eps, out);
+    check("rms_norm_rows");
+}
+
+void hybrid_compact_pairs(const int32_t* src_tok, const int32_t* src_dst, const PairSlice* slices, int n_slices,
+                          int32_t* dst_tok, int32_t* dst_dst, void* stream) {
+    if (n_slices <= 0) return;
+    hybrid_compact_pairs_kernel<<<dim3((unsigned) n_slices), dim3(128), 0, (cudaStream_t) stream>>>(
+        src_tok, src_dst, slices, dst_tok, dst_dst);
+    check("hybrid_compact_pairs");
+}
+
+void hybrid_weighted_add(const float* sub_out, const int32_t* sub_dst, const float* rw, int pairs, int k, int width,
+                         float* sum_lat, void* stream) {
+    if (pairs <= 0) return;
+    hybrid_weighted_add_kernel<<<dim3((unsigned) pairs), dim3(256), 0, (cudaStream_t) stream>>>(
+        sub_out, sub_dst, rw, k, width, sum_lat);
+    check("hybrid_weighted_add");
 }
 
 void bf16_lo(const float* x, uint16_t* hi_lo, int64_t n, void* stream) {

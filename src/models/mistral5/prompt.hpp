@@ -23,6 +23,9 @@
 namespace basalt::kernels {
 struct RouterArgs;
 }
+namespace basalt::prefill::mmq {
+class Context;
+}
 
 namespace basalt::models::mistral5 {
 
@@ -109,7 +112,29 @@ public:
     /// `out` [rows * k][n_latent] (row r * k + slot); then the layer's staging is free for the layer two after it.
     void experts(int l, const int32_t* ids, int rows, float* out, cudaStream_t st);
 
+    // ---- hybrid MMQ + sub-batched MoE prefill (IQ4_NL/IQ4_XS dense + mixed MXFP4/Q3_K/Q2_K experts) ----
+    bool hybrid_active() const { return hybrid_; }
+    int hybrid_micro_rows() const { return hybrid_micro_; }
+    int hybrid_chunk_rows() const { return hybrid_super_; }
+    float* hybrid_streams_dev(int r0) const {
+        return hy_streams_d_ ? hy_streams_d_ + (size_t) r0 * kStreams * m_.geo().n_embd : nullptr;
+    }
+    void hybrid_load_streams(int r0, int n, float* dst, cudaStream_t st) const;
+    void hybrid_store_streams(int r0, int n, const float* src, cudaStream_t st) const;
+    float* hybrid_lat() const { return hy_lat_; }
+    float* hybrid_sum_lat() const { return hy_sum_lat_; }
+    int32_t* hybrid_ids() const { return hy_ids_; }
+    float* hybrid_rw() const { return hy_rw_; }
+    /// Runs layer `l`'s experts over all `T` rows (`lat [T][LT]`, `ids/rw [T][k]`), accumulating weighted outputs into
+    /// `sum_lat [T][LT]` (zeroed inside). VRAM MXFP4 homes run on FP8 tensor cores while RAM experts double-buffer
+    /// through `staging_` into MMQ int8 tensor cores (or FP8 for spilled MXFP4).
+    void hybrid_experts(int l, const float* lat, const int32_t* ids, const float* rw, int T, float* sum_lat,
+                        cudaStream_t st);
+
 private:
+    bool hybrid_begin(cudaStream_t st, int rows, bool& windows, std::string& err);
+    cudaError_t hybrid_alloc(int super_T, int micro_R, bool gpu_streams, int max_sb_pairs, uint64_t staging_half,
+                             int64_t score_cap, uint64_t blas_ws_bytes, int64_t max_mlp_rows, bool has_iq4);
     void gemm_xb(const uint16_t* w, int64_t n_out, int64_t K, int rows, float* y, int64_t ld_y, bool accumulate,
                  cudaStream_t st);
     void plan_rows(int rows, cudaStream_t st);
@@ -122,11 +147,50 @@ private:
 
     Mistral5Model& m_;
     std::unique_ptr<Work> w_;
+    std::unique_ptr<prefill::mmq::Context> mmq_;
     cudaStream_t copy_ = nullptr;
     cudaEvent_t copied_[2] = {}, done_[2] = {}, staged_ = nullptr;
     int32_t* io_h_ = nullptr;           // pinned [2][kMaxChunk]
     std::vector<void*> bufs_;
     bool began_ = false;
+    bool hybrid_ = false;
+    int hybrid_micro_ = 0;
+    int hybrid_super_ = 0;
+    int hybrid_fit_ = kMaxChunk;
+    int max_sb_pairs_ = 0;
+    uint64_t staging_half_ = 0;
+    uint64_t held_hybrid_ = 0;
+    uint64_t blas_ws_bytes_ = 0;
+    float* hy_streams_d_ = nullptr;     // [T][kStreams][E] if on GPU
+    float* hy_streams_h_ = nullptr;     // pinned [T][kStreams][E] if host-backed
+    float* hy_lat_ = nullptr;           // [T][LT]
+    float* hy_sum_lat_ = nullptr;       // [T][LT]
+    int32_t* hy_ids_ = nullptr;         // [T][k]
+    float* hy_rw_ = nullptr;            // [T][k]
+    void* hy_xq_lat_mx_ = nullptr;      // MXFP8 planes of hy_lat_ [T][LT]
+    float* hy_mlp_h_ = nullptr;         // optional dedicated MLP FP32 hidden if up.rows > gdp.conv_cols()
+    float* sb_h_ = nullptr;             // [max_sb_pairs][F] FP32
+    float* sb_out_ = nullptr;           // [max_sb_pairs][LT] FP32
+    void* sb_xq_h_ = nullptr;           // MXFP8 or q8_1_mmq [max_sb_pairs][F]
+    void* sb_xq_lat_ = nullptr;         // q8_1_mmq [max_sb_pairs][LT]
+    int32_t* sb_tok_ = nullptr;         // [max_sb_pairs]
+    int32_t* sb_dst_ = nullptr;         // [max_sb_pairs]
+    int32_t* sb_iota_ = nullptr;        // [max_sb_pairs] 0..max_sb_pairs-1
+    int32_t* sb_blk_ = nullptr;         // [n_expert + 1]
+    int32_t* sb_bounds_d_[2] = {};      // [n_expert + 1]
+    const void** sb_up_ptrs_d_[2] = {}; // [n_expert]
+    const void** sb_dn_ptrs_d_[2] = {}; // [n_expert]
+    PairSlice* sb_slices_d_[2] = {};    // [n_expert]
+    int32_t* bounds_h_ = nullptr;       // pinned [n_expert + 1]
+    int32_t* sb_bounds_h_[2] = {};      // pinned [n_expert + 1]
+    const void** sb_up_ptrs_h_[2] = {}; // pinned [n_expert]
+    const void** sb_dn_ptrs_h_[2] = {}; // pinned [n_expert]
+    PairSlice* sb_slices_h_[2] = {};    // pinned [n_expert]
+    struct ExpertMeta {
+        uint8_t gu_type = 0, d_type = 0;
+        uint64_t bytes = 0, down_off = 0;
+    };
+    std::vector<std::vector<ExpertMeta>> hy_meta_;   // [n_moe][n_expert]
     int rows_ = 0;                      // the open buffers' rows
     int fit_ = kMaxChunk;               // the widest buffers the card had room for in this read
     // the buffers of the products

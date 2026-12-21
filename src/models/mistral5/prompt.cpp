@@ -11,6 +11,7 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/router.hpp"
 #include "basalt/log.hpp"
+#include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/session_internal.hpp"
@@ -18,6 +19,8 @@
 #include <cublas_v2.h>
 
 #include <algorithm>
+#include <map>
+#include <set>
 
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
@@ -27,9 +30,18 @@ namespace {
 
 constexpr uint64_t kBlasWorkspace = 32ull << 20;
 
+constexpr int kTypeIq4Nl = 20;
+constexpr int kTypeIq4Xs = 23;
 constexpr int kTypeMxfp4 = 39;
 constexpr uint64_t kMiB = 1ull << 20;
 constexpr uint64_t kMargin = 256 * kMiB;   // beside the path's own bytes: the products' launch scratch
+constexpr uint64_t kHybridMargin = 48 * kMiB;
+constexpr uint64_t kHybridMinFloor = 128 * kMiB;
+
+int dense_ggml_type(DenseQuant q) {
+    return q == DenseQuant::Iq4Xs ? kTypeIq4Xs : q == DenseQuant::Iq4Nl ? kTypeIq4Nl : -1;
+}
+uint64_t align256(uint64_t n) { return (n + 255ull) & ~255ull; }
 
 // A chunk's own bytes in a pass beside chunk 0: its streams and its rows.
 uint64_t pass_row_bytes(const Geometry& g) { return (uint64_t) kStreams * g.n_embd * 4 + 2 * 4; }
@@ -177,6 +189,7 @@ cudaError_t PromptPath::alloc_all() {
     up_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     dn_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     xb_ = (uint16_t*) a((size_t) R * g.n_embd * 2);
+    blas_ws_bytes_ = kBlasWorkspace;
     blas_ws_ = a(kBlasWorkspace);
     if (!ok) {
         const cudaError_t status = cudaGetLastError();
@@ -187,11 +200,36 @@ cudaError_t PromptPath::alloc_all() {
 }
 
 void PromptPath::free_all() {
+    mmq_.reset();
     for (void* p : bufs_) cudaFree(p);
     bufs_.clear();
     if (staging_) cudaFree(staging_);
     staging_ = nullptr;
     stage_n_ = 0;
+    if (hy_streams_h_) cudaFreeHost(hy_streams_h_);
+    hy_streams_h_ = nullptr;
+    hy_streams_d_ = nullptr;
+    hy_lat_ = hy_sum_lat_ = hy_rw_ = hy_mlp_h_ = sb_h_ = sb_out_ = nullptr;
+    hy_ids_ = sb_tok_ = sb_dst_ = sb_iota_ = sb_blk_ = nullptr;
+    hy_xq_lat_mx_ = sb_xq_h_ = sb_xq_lat_ = nullptr;
+    if (bounds_h_) cudaFreeHost(bounds_h_);
+    bounds_h_ = nullptr;
+    for (int s = 0; s < 2; ++s) {
+        sb_bounds_d_[s] = nullptr;
+        sb_up_ptrs_d_[s] = sb_dn_ptrs_d_[s] = nullptr;
+        sb_slices_d_[s] = nullptr;
+        if (sb_bounds_h_[s]) cudaFreeHost(sb_bounds_h_[s]);
+        if (sb_up_ptrs_h_[s]) cudaFreeHost(sb_up_ptrs_h_[s]);
+        if (sb_dn_ptrs_h_[s]) cudaFreeHost(sb_dn_ptrs_h_[s]);
+        if (sb_slices_h_[s]) cudaFreeHost(sb_slices_h_[s]);
+        sb_bounds_h_[s] = nullptr;
+        sb_up_ptrs_h_[s] = sb_dn_ptrs_h_[s] = nullptr;
+        sb_slices_h_[s] = nullptr;
+    }
+    hy_meta_.clear();
+    hybrid_ = false;
+    hybrid_micro_ = hybrid_super_ = max_sb_pairs_ = 0;
+    staging_half_ = held_hybrid_ = blas_ws_bytes_ = 0;
     *w_ = Work{};
     eb_ = ExpertBufs{};
     pass_streams_.clear();
@@ -214,17 +252,10 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     if (began_ && !end(st, err)) return false;
     rows_ = want;
     const Geometry& g = m_.geo();
-    if (m_.dense_iq4()) {
-        windows = true;
-        return true;
-    }
     core::ExpertTier* tier = m_.tier();
-    for (int l = 0; l < g.n_moe; ++l) {
-        if (tier->has_per_expert_layer(l)) {
-            windows = true;
-            return true;
-        }
-    }
+    bool any_per_expert = false;
+    for (int l = 0; l < g.n_moe; ++l) any_per_expert = any_per_expert || tier->has_per_expert_layer(l);
+    if (m_.dense_iq4() || any_per_expert) return hybrid_begin(st, rows, windows, err);
     const int NE = g.n_expert, NL = g.n_moe;
     const uint64_t slot = m_.stage_slot();
     if (cudaStreamSynchronize(st) != cudaSuccess || !m_.experts()->prompt_begin(st, err) || cudaStreamSynchronize(st) != cudaSuccess) {
@@ -383,6 +414,7 @@ bool PromptPath::end(cudaStream_t st, std::string& err) {
 
 uint64_t PromptPath::held_bytes() const {
     if (!began_) return 0;
+    if (hybrid_) return held_hybrid_;
     return work_bytes(rows_) + (staging_ ? 2 * (uint64_t) stage_n_ * m_.stage_slot() + 4096 : 0);
 }
 
@@ -520,6 +552,23 @@ mx::Product PromptPath::one(const Mx8& m, const void* act, int rows) const {
 }
 
 void PromptPath::mx8(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st) {
+    if (m.quant != DenseQuant::Mxfp8) {
+        const int t = dense_ggml_type(m.quant);
+        prefill::mmq::quantize(x, nullptr, xq_, t, m.K, m.K, rows, st);
+        prefill::mmq::Product p;
+        p.w = m.w;
+        p.type = t;
+        p.w_rows = m.rows;
+        p.w_cols = m.K;
+        p.n = 1;
+        p.xq = xq_;
+        p.total_rows = rows;
+        p.max_rows = rows;
+        p.dst = y;
+        p.ld_dst = m.rows;
+        mmq_->run(p, st);
+        return;
+    }
     plan_rows(rows, st);
     mx::quantize_tokens(x, rows, m.K, m.K, xq_, st);
     mx::Product p = one(m, xq_, rows);
@@ -529,6 +578,26 @@ void PromptPath::mx8(const Mx8& m, const float* x, int rows, float* y, cudaStrea
 }
 
 void PromptPath::mlp(const Mx8& up, const Mx8& down, const float* x, int rows, float* y, cudaStream_t st) {
+    if (up.quant != DenseQuant::Mxfp8 || down.quant != DenseQuant::Mxfp8) {
+        const int dt = dense_ggml_type(down.quant);
+        if (dt < 0) throw std::runtime_error("mistral5 prompt mlp: unsupported mixed dense quant");
+        float* h_tmp = hy_mlp_h_ ? hy_mlp_h_ : w_->conv;
+        mx8(up, x, rows, h_tmp, st);
+        prefill::mmq::relu2_quantize(h_tmp, eb_.xq_h, dt, rows, up.rows, m_.geo().clamp, st);
+        prefill::mmq::Product d;
+        d.w = down.w;
+        d.type = dt;
+        d.w_rows = down.rows;
+        d.w_cols = down.K;
+        d.n = 1;
+        d.xq = eb_.xq_h;
+        d.total_rows = rows;
+        d.max_rows = rows;
+        d.dst = y;
+        d.ld_dst = down.rows;
+        mmq_->run(d, st);
+        return;
+    }
     plan_rows(rows, st);
     mx::quantize_tokens(x, rows, up.K, up.K, xq_, st);
     mx::Product u = one(up, xq_, rows);
@@ -554,7 +623,8 @@ void PromptPath::gemm_xb(const uint16_t* w, int64_t n_out, int64_t K, int rows, 
                          cudaStream_t st) {
     const cublasHandle_t h = (cublasHandle_t) blas_;
     cublasSetStream(h, st);
-    cublasSetWorkspace(h, blas_ws_, kBlasWorkspace);
+    const uint64_t ws = blas_ws_bytes_ ? blas_ws_bytes_ : kBlasWorkspace;
+    cublasSetWorkspace(h, blas_ws_, ws);
     const float one = 1.0f, beta = accumulate ? 1.0f : 0.0f;
     const cublasStatus_t e = cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, (int) n_out, rows, (int) K, &one, w, CUDA_R_16BF, (int) K,
                                           xb_, CUDA_R_16BF, (int) K, &beta, y, CUDA_R_32F, (int) ld_y, CUBLAS_COMPUTE_32F,
@@ -629,6 +699,499 @@ void PromptPath::experts(int l, const int32_t* ids, int rows, float* out, cudaSt
     if (staging_ && !hold_) {   // only the last chunk releases the layer's staging
         cudaEventRecord(done_[l & 1], st);
         if (l + 2 < g.n_moe) issue(l + 2);
+    }
+}
+
+void PromptPath::hybrid_load_streams(int r0, int n, float* dst, cudaStream_t st) const {
+    const size_t row_floats = (size_t) kStreams * m_.geo().n_embd;
+    cudaMemcpyAsync(dst, hy_streams_h_ + (size_t) r0 * row_floats, (size_t) n * row_floats * sizeof(float),
+                    cudaMemcpyHostToDevice, st);
+}
+
+void PromptPath::hybrid_store_streams(int r0, int n, const float* src, cudaStream_t st) const {
+    const size_t row_floats = (size_t) kStreams * m_.geo().n_embd;
+    cudaMemcpyAsync(hy_streams_h_ + (size_t) r0 * row_floats, src, (size_t) n * row_floats * sizeof(float),
+                    cudaMemcpyDeviceToHost, st);
+}
+
+cudaError_t PromptPath::hybrid_alloc(int super_T, int micro_R, bool gpu_streams, int max_sb_pairs, uint64_t staging_half,
+                                     int64_t score_cap, uint64_t blas_ws_bytes, int64_t max_mlp_rows, bool has_iq4) {
+    namespace mmq = prefill::mmq;
+    const Geometry& g = m_.geo();
+    const int64_t E = g.n_embd, LT = g.n_latent, F = g.n_ff_exp, NE = g.n_expert, K = g.n_used;
+    const int64_t wide = std::max<int64_t>({(int64_t) g.n_head * g.head_dim, 2 * E, has_iq4 ? max_mlp_rows : (int64_t) 0});
+    bool ok = work_layout(*w_, g, micro_R, m_.context(), &bufs_, nullptr, score_cap);
+    const auto a = [&](size_t b) { return core::device_take(bufs_, b, ok); };
+    const size_t xq_bytes = std::max(mx::act_bytes(micro_R, wide), has_iq4 ? mmq::q8_bytes(micro_R, wide) : (size_t) 0);
+    xq_ = a(xq_bytes);
+    bounds1_ = (int32_t*) a(8);
+    blk1_ = (int32_t*) a(8);
+    const int64_t P_T = (int64_t) super_T * K;
+    eb_.sort_scr = a(bk::moe_sort_scratch((int) P_T, (int) NE));
+    eb_.bounds = (int32_t*) a((size_t) (NE + 1) * 4);
+    eb_.tok = (int32_t*) a((size_t) P_T * 4);
+    eb_.dst = (int32_t*) a((size_t) P_T * 4);
+    eb_.exp = (int32_t*) a((size_t) P_T * 4);
+    eb_.xq_h = w_->proj;
+    eb_.blk = (int32_t*) a((size_t) (NE + 1) * 4);
+    xq_lat_ = nullptr;
+    xb_ = (uint16_t*) a((size_t) micro_R * E * 2);
+    blas_ws_bytes_ = blas_ws_bytes;
+    blas_ws_ = a(blas_ws_bytes);
+    if (has_iq4 && max_mlp_rows > g.gdp.conv_cols())
+        hy_mlp_h_ = (float*) a((size_t) micro_R * max_mlp_rows * sizeof(float));
+    if (gpu_streams)
+        hy_streams_d_ = (float*) a((size_t) super_T * kStreams * E * sizeof(float));
+    hy_lat_ = (float*) a((size_t) super_T * LT * sizeof(float));
+    hy_sum_lat_ = (float*) a((size_t) super_T * LT * sizeof(float));
+    hy_ids_ = (int32_t*) a((size_t) P_T * sizeof(int32_t));
+    hy_rw_ = (float*) a((size_t) P_T * sizeof(float));
+    hy_xq_lat_mx_ = a(mx::act_bytes(super_T, LT));
+    sb_h_ = (float*) a((size_t) max_sb_pairs * F * sizeof(float));
+    sb_out_ = (float*) a((size_t) max_sb_pairs * LT * sizeof(float));
+    sb_xq_h_ = a(std::max(mx::act_bytes(max_sb_pairs, F), mmq::q8_bytes(max_sb_pairs, F)));
+    sb_xq_lat_ = a(mmq::q8_bytes(max_sb_pairs, LT));
+    sb_tok_ = (int32_t*) a((size_t) max_sb_pairs * sizeof(int32_t));
+    sb_dst_ = (int32_t*) a((size_t) max_sb_pairs * sizeof(int32_t));
+    sb_iota_ = (int32_t*) a((size_t) max_sb_pairs * sizeof(int32_t));
+    sb_blk_ = (int32_t*) a((size_t) (NE + 1) * sizeof(int32_t));
+    for (int s = 0; s < 2; ++s) {
+        sb_bounds_d_[s] = (int32_t*) a((size_t) (NE + 1) * sizeof(int32_t));
+        sb_up_ptrs_d_[s] = (const void**) a((size_t) NE * sizeof(void*));
+        sb_dn_ptrs_d_[s] = (const void**) a((size_t) NE * sizeof(void*));
+        sb_slices_d_[s] = (PairSlice*) a((size_t) NE * sizeof(PairSlice));
+    }
+    if (!ok) {
+        const cudaError_t status = cudaGetLastError();
+        return status == cudaSuccess ? cudaErrorUnknown : status;
+    }
+    if (!gpu_streams) {
+        const cudaError_t hs = cudaHostAlloc((void**) &hy_streams_h_, (size_t) super_T * kStreams * E * sizeof(float),
+                                             cudaHostAllocDefault);
+        if (hs != cudaSuccess) return hs;
+    }
+    if (cudaHostAlloc((void**) &bounds_h_, (size_t) (NE + 1) * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess)
+        return cudaErrorMemoryAllocation;
+    for (int s = 0; s < 2; ++s) {
+        if (cudaHostAlloc((void**) &sb_bounds_h_[s], (size_t) (NE + 1) * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess ||
+            cudaHostAlloc((void**) &sb_up_ptrs_h_[s], (size_t) NE * sizeof(void*), cudaHostAllocDefault) != cudaSuccess ||
+            cudaHostAlloc((void**) &sb_dn_ptrs_h_[s], (size_t) NE * sizeof(void*), cudaHostAllocDefault) != cudaSuccess ||
+            cudaHostAlloc((void**) &sb_slices_h_[s], (size_t) NE * sizeof(PairSlice), cudaHostAllocDefault) != cudaSuccess)
+            return cudaErrorMemoryAllocation;
+    }
+    const size_t stg_bytes = (size_t) 2 * staging_half + 4096;
+    cudaError_t status = cudaMalloc((void**) &staging_, stg_bytes);
+    if (status == cudaSuccess) status = cudaMemsetAsync(staging_, 0, stg_bytes, copy_);
+    if (status == cudaSuccess) mmq::iota(sb_iota_, max_sb_pairs, copy_);
+    if (status == cudaSuccess) status = cudaStreamSynchronize(copy_);
+    if (status != cudaSuccess) return status;
+    plan_rows_ = 0;
+    return cudaSuccess;
+}
+
+bool PromptPath::hybrid_begin(cudaStream_t st, int rows, bool& windows, std::string& err) {
+    namespace mmq = prefill::mmq;
+    const Geometry& g = m_.geo();
+    core::ExpertTier* tier = m_.tier();
+    const int NL = g.n_moe, NE = g.n_expert, LT = g.n_latent, F = g.n_ff_exp, E = g.n_embd, K = g.n_used;
+    const int micro_R = 256;
+    if (!began_) hybrid_fit_ = kMaxChunk;
+    const int want_T = std::min(hybrid_fit_, std::max(micro_R, (rows + micro_R - 1) / micro_R * micro_R));
+    if (began_ && hybrid_ && hybrid_super_ >= want_T) return true;
+    if (began_ && !end(st, err)) return false;
+
+    const auto fallback = [&](const char* why) {
+        free_all();
+        basalt::log::warn("basalt mistral5", "hybrid prompt path unavailable (%s), reading in decode windows", why);
+        windows = true;
+        return true;
+    };
+    if (!mmq::built()) return fallback("MMQ not built");
+    if (!tier->peers().empty()) return fallback("multi-GPU peer mode not supported");
+
+    // Inspect dense quant types and every MoE expert's (gu_type, d_type, bytes, down_off).
+    const bool has_iq4 = m_.dense_iq4();
+    int64_t max_mlp_rows = g.n_ff;
+    int non_moe_blocks = 0;
+    std::set<int> dense_types;
+    for (const BlockWeights& b : m_.blocks()) {
+        if (b.moe.layer < 0) ++non_moe_blocks;
+        if (b.b.kind == Kind::Mlp) {
+            max_mlp_rows = std::max(max_mlp_rows, b.up.rows);
+            if (b.up.quant != DenseQuant::Mxfp8) dense_types.insert(dense_ggml_type(b.up.quant));
+            if (b.down.quant != DenseQuant::Mxfp8) dense_types.insert(dense_ggml_type(b.down.quant));
+        } else if (b.b.kind == Kind::Gdp) {
+            if (b.gdp.in.quant != DenseQuant::Mxfp8) dense_types.insert(dense_ggml_type(b.gdp.in.quant));
+            if (b.gdp.out.quant != DenseQuant::Mxfp8) dense_types.insert(dense_ggml_type(b.gdp.out.quant));
+        } else {
+            if (b.sdsa.qkv.quant != DenseQuant::Mxfp8) dense_types.insert(dense_ggml_type(b.sdsa.qkv.quant));
+            if (b.sdsa.out.quant != DenseQuant::Mxfp8) dense_types.insert(dense_ggml_type(b.sdsa.out.quant));
+            if (b.sdsa.idx_q.quant != DenseQuant::Mxfp8) dense_types.insert(dense_ggml_type(b.sdsa.idx_q.quant));
+        }
+        if (b.moe.layer >= 0) {
+            max_mlp_rows = std::max(max_mlp_rows, b.moe.sh_up.rows);
+            if (b.moe.sh_up.quant != DenseQuant::Mxfp8) dense_types.insert(dense_ggml_type(b.moe.sh_up.quant));
+            if (b.moe.sh_down.quant != DenseQuant::Mxfp8) dense_types.insert(dense_ggml_type(b.moe.sh_down.quant));
+        }
+    }
+    for (int t : dense_types) {
+        if (t < 0 || !mmq::fits(t, E) || !mmq::fits(t, max_mlp_rows) ||
+            !mmq::fits(t, (int64_t) g.gdp.conv_cols() + g.gdp.out_cols()) ||
+            !mmq::fits(t, g.gdp.out_cols()) || !mmq::fits(t, (int64_t) g.n_head * g.head_dim + 2 * g.head_dim))
+            return fallback("dense quant type not supported by MMQ");
+    }
+
+    hy_meta_.assign((size_t) NL, std::vector<ExpertMeta>((size_t) NE));
+    std::set<int> exp_types_up, exp_types_dn;
+    uint64_t cold_bytes = 0;
+    uint64_t max_single_expert = 0;
+    for (int l = 0; l < NL; ++l) {
+        const ExpertLayer& el = m_.pack().experts[(size_t) l];
+        for (int e = 0; e < NE; ++e) {
+            const core::ExpertTier::Source src = tier->locate(l, e);
+            const uint8_t* host = src.dev ? nullptr : tier->host_blob(l, e);
+            if (!src.dev && !host) continue;   // pruned
+            const int gt = el.has_per_expert() ? el.expert_gu_type[(size_t) e] : el.gu_type;
+            const int dt = el.has_per_expert() ? el.expert_d_type[(size_t) e] : el.d_type;
+            const int ut = el.has_per_expert() ? el.expert_up_type[(size_t) e] : el.gu_type;
+            const uint64_t eb = el.has_per_expert() ? el.expert_bytes[(size_t) e] : el.blob_bytes;
+            if (eb == 0) continue;
+            if (gt != ut) return fallback("gated/asymmetric expert up_type != gu_type");
+            if (gt != kTypeMxfp4 || dt != kTypeMxfp4) {
+                if (!mmq::fits(gt, F) || !mmq::fits(dt, LT)) return fallback("expert quant type not supported by MMQ");
+                if (mmq::read_past_bytes(gt, LT) != 0 || mmq::read_past_bytes(dt, F) != 0)
+                    return fallback("expert K dimension requires read-past padding");
+                exp_types_up.insert(gt);
+                exp_types_dn.insert(dt);
+            }
+            bk::NativeExpertLayout L = bk::native_expert_layout(gt, dt, LT, F);
+            bk::native_expert_gateless(L, g.clamp);
+            if (L.bytes != eb) return fallback("expert blob size mismatch");
+            hy_meta_[(size_t) l][(size_t) e] = {(uint8_t) gt, (uint8_t) dt, eb, L.down_off};
+            if (!src.dev) cold_bytes += eb;
+            max_single_expert = std::max(max_single_expert, align256(eb));
+        }
+    }
+
+    if (cudaStreamSynchronize(st) != cudaSuccess || !m_.experts()->prompt_begin(st, err) ||
+        cudaStreamSynchronize(st) != cudaSuccess) {
+        if (err.empty()) err = "the session stream failed";
+        return false;
+    }
+
+    size_t free_b = 0, total_b = 0;
+    if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
+        err = "cannot query free memory for the hybrid prompt path";
+        return false;
+    }
+    const uint64_t safe_floor = std::min<uint64_t>(tier->free_floor(), kHybridMinFloor);
+    const uint64_t avail = free_b > safe_floor + kHybridMargin ? free_b - safe_floor - kHybridMargin : 0;
+
+    // Estimate device bytes for a candidate configuration (matches hybrid_alloc + 16 MiB granule margin).
+    const int64_t wide = std::max<int64_t>({(int64_t) g.n_head * g.head_dim, 2 * E, has_iq4 ? max_mlp_rows : (int64_t) 0});
+    const auto est_bytes = [&](int super_T, bool gpu_streams, int max_sb_pairs, uint64_t stg_half, int64_t sc_cap,
+                               uint64_t blas_ws) -> uint64_t {
+        Work tmp;
+        uint64_t sum = 0;
+        work_layout(tmp, g, micro_R, m_.context(), nullptr, &sum, sc_cap);
+        sum += std::max(mx::act_bytes(micro_R, wide), has_iq4 ? mmq::q8_bytes(micro_R, wide) : (size_t) 0);
+        const int64_t P_T = (int64_t) super_T * K;
+        sum += bk::moe_sort_scratch((int) P_T, NE) + (uint64_t) (NE + 1) * 4 * 2 + (uint64_t) P_T * 4 * 3;
+        sum += (uint64_t) micro_R * E * 2 + blas_ws;
+        if (has_iq4 && max_mlp_rows > g.gdp.conv_cols())
+            sum += (uint64_t) micro_R * max_mlp_rows * sizeof(float);
+        if (gpu_streams) sum += (uint64_t) super_T * kStreams * E * sizeof(float);
+        sum += (uint64_t) super_T * LT * sizeof(float) * 2 + (uint64_t) P_T * 8 + mx::act_bytes(super_T, LT);
+        sum += (uint64_t) max_sb_pairs * (F + LT) * sizeof(float);
+        sum += std::max(mx::act_bytes(max_sb_pairs, F), mmq::q8_bytes(max_sb_pairs, F)) + mmq::q8_bytes(max_sb_pairs, LT);
+        sum += (uint64_t) max_sb_pairs * 12 + (uint64_t) (NE + 1) * 32;
+        sum += 2 * stg_half + 4096 + 16 * kMiB;
+        return sum;
+    };
+
+    const uint64_t min_stg = std::max<uint64_t>(align256(max_single_expert), 16 * kMiB);
+    struct Choice {
+        bool valid = false, gpu_streams = false;
+        int super_T = 0, max_sb_pairs = 0;
+        uint64_t stg_half = 0, blas_ws = 0, est = 0;
+        int64_t score_cap = 0;
+        double cost = 1e30;
+    } best;
+    const uint64_t blas_ws = avail >= 512 * kMiB ? kBlasWorkspace : (8 * kMiB);
+    // Search all score_cap values together so tight VRAM shrinks scratch/staging to unlock larger super_T
+    // (each doubling of T halves full PCIe sweeps of RAM experts).
+    const int64_t score_caps[] = {1ll << 22, 1ll << 21, 1ll << 20};
+    const int ts[] = {16384, 8192, 4096, 2048, 1024, 512, 256};
+    const std::pair<int, uint64_t> sbs[] = {
+        {2048, 128 * kMiB}, {2048, 64 * kMiB}, {1024, 64 * kMiB}, {1024, 48 * kMiB},
+        {1024, 32 * kMiB},  {512, 48 * kMiB},  {512, 32 * kMiB},  {512, 16 * kMiB},
+        {256, 16 * kMiB},
+    };
+    for (int64_t sc : score_caps) {
+        for (int cand_T : ts) {
+            const int T = std::min(want_T, cand_T);
+            if (T < micro_R) continue;
+            for (bool gs : {true, false}) {
+                for (const auto& sb : sbs) {
+                    const uint64_t stg = std::max(sb.second, min_stg);
+                    const uint64_t need = est_bytes(T, gs, sb.first, stg, sc, blas_ws);
+                    if (need > avail) continue;
+                    const double stream_pcie = gs ? 0.0 : (double) (2 * non_moe_blocks + 3 * NL) * kStreams * E * 4.0;
+                    // Prefer larger staging, sub-batch pairs, and score_cap when PCIe cost ties.
+                    const double tie = -1e-3 * (double) (sb.first + (int) (stg >> 20) + (int) ((sc * 4) >> 20));
+                    const double cost = (double) cold_bytes / (double) T + stream_pcie + tie;
+                    if (!best.valid || cost < best.cost) best = {true, gs, T, sb.first, stg, blas_ws, need, sc, cost};
+                }
+            }
+        }
+    }
+    if (!best.valid) {
+        basalt::log::warn("basalt mistral5", "hybrid prompt path: only %llu MiB usable (free %llu MiB, floor %llu MiB)",
+                          (unsigned long long) (avail >> 20), (unsigned long long) (free_b >> 20),
+                          (unsigned long long) (safe_floor >> 20));
+        return fallback("insufficient free VRAM");
+    }
+
+    cudaError_t status = hybrid_alloc(best.super_T, micro_R, best.gpu_streams, best.max_sb_pairs, best.stg_half,
+                                      best.score_cap, best.blas_ws, max_mlp_rows, has_iq4);
+    if (status != cudaSuccess) {
+        cudaGetLastError();
+        if (status == cudaErrorMemoryAllocation) return fallback("CUDA allocation failed");
+        free_all();
+        err = std::string("cannot prepare hybrid prompt buffers: ") + cudaGetErrorString(status);
+        return false;
+    }
+
+    mmq_ = std::make_unique<mmq::Context>();
+    for (int t : dense_types) mmq::load(t, E, false);
+    for (int t : exp_types_up) mmq::load(t, F, true);
+    for (int t : exp_types_dn) mmq::load(t, LT, true);
+
+    hybrid_ = true;
+    began_ = true;
+    hybrid_micro_ = micro_R;
+    hybrid_super_ = best.super_T;
+    max_sb_pairs_ = best.max_sb_pairs;
+    staging_half_ = best.stg_half;
+    held_hybrid_ = best.est;
+    basalt::log::info("basalt mistral5",
+                      "hybrid prompt path: T=%d R=%d streams=%s staging=2x%lluMiB sb_pairs=%d score=%.0fMiB "
+                      "(est %.0f MiB / %llu MiB free)",
+                      best.super_T, micro_R, best.gpu_streams ? "GPU" : "pinned",
+                      (unsigned long long) (best.stg_half >> 20), best.max_sb_pairs,
+                      (double) (best.score_cap * 4) / (double) kMiB, (double) best.est / (double) kMiB,
+                      (unsigned long long) (free_b >> 20));
+    return true;
+}
+
+void PromptPath::hybrid_experts(int l, const float* lat, const int32_t* ids, const float* rw, int T, float* sum_lat,
+                                cudaStream_t st) {
+    namespace mmq = prefill::mmq;
+    const Geometry& g = m_.geo();
+    core::ExpertTier* tier = m_.tier();
+    const int NE = g.n_expert, LT = g.n_latent, F = g.n_ff_exp, K = g.n_used;
+
+    bk::moe_sort(ids, T, K, NE, eb_.sort_scr, eb_.bounds, eb_.tok, eb_.dst, eb_.exp, st);
+    cudaMemcpyAsync(bounds_h_, eb_.bounds, (size_t) (NE + 1) * sizeof(int32_t), cudaMemcpyDeviceToHost, st);
+    cudaMemsetAsync(sum_lat, 0, (size_t) T * LT * sizeof(float), st);
+    if (cudaStreamSynchronize(st) != cudaSuccess) throw std::runtime_error("mistral5 hybrid moe_sort sync failed");
+
+    struct Item {
+        int32_t src_off = 0, len = 0;
+        const uint8_t* dev = nullptr;
+        const uint8_t* host = nullptr;
+        uint64_t bytes = 0, down_off = 0, stage_off = 0;
+        bool batch = false;
+    };
+    struct Batch {
+        int ut = 0, dt = 0;
+        bool on_vram = false;
+        int pair_cnt = 0, max_cnt = 0;
+        std::vector<Item> items;
+    };
+
+    bool any_mx = false;
+    std::map<std::pair<int, int>, std::vector<Item>> vram_groups, ram_groups;
+    for (int e = 0; e < NE; ++e) {
+        const int32_t b0 = bounds_h_[e], b1 = bounds_h_[e + 1];
+        if (b1 <= b0) continue;
+        const ExpertMeta& em = hy_meta_[(size_t) l][(size_t) e];
+        if (em.bytes == 0) continue;
+        const core::ExpertTier::Source src = tier->locate(l, e);
+        if (em.gu_type == kTypeMxfp4 && em.d_type == kTypeMxfp4) any_mx = true;
+        Item it;
+        it.src_off = b0;
+        it.len = b1 - b0;
+        it.bytes = em.bytes;
+        it.down_off = em.down_off;
+        if (src.dev) {
+            it.dev = src.dev;
+            vram_groups[{em.gu_type, em.d_type}].push_back(it);
+        } else {
+            it.host = tier->host_blob(l, e);
+            if (!it.host) continue;
+            it.batch = tier->pinned_blob(l, e) != nullptr;
+            ram_groups[{em.gu_type, em.d_type}].push_back(it);
+        }
+    }
+
+    if (any_mx) mx::quantize_tokens(lat, T, LT, LT, hy_xq_lat_mx_, st);
+
+    const auto pack_batches = [&](const std::map<std::pair<int, int>, std::vector<Item>>& groups, bool on_vram,
+                                  std::vector<Batch>& out) {
+        for (const auto& kv : groups) {
+            const int ut = kv.first.first, dt = kv.first.second;
+            Batch cur;
+            cur.ut = ut;
+            cur.dt = dt;
+            cur.on_vram = on_vram;
+            uint64_t used_b = 0;
+            for (const Item& src_it : kv.second) {
+                for (int32_t off = 0; off < src_it.len; off += max_sb_pairs_) {
+                    Item part = src_it;
+                    part.src_off = src_it.src_off + off;
+                    part.len = std::min(max_sb_pairs_, src_it.len - off);
+                    const uint64_t need_b = on_vram ? 0 : align256(part.bytes);
+                    if (!cur.items.empty() &&
+                        (cur.pair_cnt + part.len > max_sb_pairs_ || (!on_vram && used_b + need_b > staging_half_))) {
+                        out.push_back(std::move(cur));
+                        cur = Batch{};
+                        cur.ut = ut;
+                        cur.dt = dt;
+                        cur.on_vram = on_vram;
+                        used_b = 0;
+                    }
+                    part.stage_off = used_b;
+                    used_b += need_b;
+                    cur.pair_cnt += part.len;
+                    cur.max_cnt = std::max(cur.max_cnt, part.len);
+                    cur.items.push_back(part);
+                }
+            }
+            if (!cur.items.empty()) out.push_back(std::move(cur));
+        }
+    };
+
+    std::vector<Batch> vram_plan, ram_plan;
+    pack_batches(vram_groups, true, vram_plan);
+    pack_batches(ram_groups, false, ram_plan);
+
+    cudaEventRecord(done_[0], st);
+    cudaEventRecord(done_[1], st);
+
+    const auto issue_copy = [&](size_t idx) {
+        const int slot = (int) (idx & 1);
+        const Batch& bt = ram_plan[idx];
+        cudaStreamWaitEvent(copy_, done_[slot], 0);
+        uint8_t* dst_base = staging_ + (size_t) slot * staging_half_;
+        for (const Item& it : bt.items) {
+            uint8_t* to = dst_base + it.stage_off;
+            if (it.batch) {
+                batch_dst_.push_back(to);
+                batch_src_.push_back(it.host);
+                batch_len_.push_back(it.bytes);
+            } else {
+                cudaMemcpyAsync(to, it.host, it.bytes, cudaMemcpyHostToDevice, copy_);
+            }
+        }
+        flush_copies(cudaMemcpyHostToDevice, copy_);
+        cudaEventRecord(copied_[slot], copy_);
+    };
+
+    const auto run_batch = [&](const Batch& bt, int slot, bool wait_copy) {
+        if (bt.items.empty() || bt.pair_cnt <= 0) return;
+        cudaEventSynchronize(done_[slot]);
+        const int G = (int) bt.items.size();
+        const uint8_t* stg_base = staging_ + (size_t) slot * staging_half_;
+        int32_t acc = 0;
+        sb_bounds_h_[slot][0] = 0;
+        for (int q = 0; q < G; ++q) {
+            const Item& it = bt.items[(size_t) q];
+            const uint8_t* base = bt.on_vram ? it.dev : (stg_base + it.stage_off);
+            sb_up_ptrs_h_[slot][q] = base;
+            sb_dn_ptrs_h_[slot][q] = base + it.down_off;
+            sb_slices_h_[slot][q] = {it.src_off, acc, it.len};
+            acc += it.len;
+            sb_bounds_h_[slot][q + 1] = acc;
+        }
+        if (wait_copy) cudaStreamWaitEvent(st, copied_[slot], 0);
+        cudaMemcpyAsync(sb_bounds_d_[slot], sb_bounds_h_[slot], (size_t) (G + 1) * sizeof(int32_t), cudaMemcpyHostToDevice, st);
+        cudaMemcpyAsync(sb_up_ptrs_d_[slot], sb_up_ptrs_h_[slot], (size_t) G * sizeof(void*), cudaMemcpyHostToDevice, st);
+        cudaMemcpyAsync(sb_dn_ptrs_d_[slot], sb_dn_ptrs_h_[slot], (size_t) G * sizeof(void*), cudaMemcpyHostToDevice, st);
+        cudaMemcpyAsync(sb_slices_d_[slot], sb_slices_h_[slot], (size_t) G * sizeof(PairSlice), cudaMemcpyHostToDevice, st);
+        hybrid_compact_pairs(eb_.tok, eb_.dst, sb_slices_d_[slot], G, sb_tok_, sb_dst_, st);
+        if (bt.ut == kTypeMxfp4 && bt.dt == kTypeMxfp4) {
+            mx::plan_blocks_w4(sb_bounds_d_[slot], G, sb_blk_, st);
+            mx::Product up;
+            up.blobs = reinterpret_cast<const unsigned long long*>(sb_up_ptrs_d_[slot]);
+            up.w_rows = F;
+            up.w_cols = LT;
+            up.n = G;
+            up.act = hy_xq_lat_mx_;
+            up.act_rows = T;
+            up.bounds = sb_bounds_d_[slot];
+            up.blk_off = sb_blk_;
+            up.blocks = mx::max_blocks_w4(bt.pair_cnt, G);
+            up.ids = sb_tok_;
+            up.w_mxfp4 = true;
+            up.relu2_act = sb_xq_h_;
+            up.relu2_rows = bt.pair_cnt;
+            up.relu2_cap = g.clamp;
+            mx::run(up, st);
+            mx::Product dn = up;
+            dn.relu2_act = nullptr;
+            dn.blobs = reinterpret_cast<const unsigned long long*>(sb_dn_ptrs_d_[slot]);
+            dn.w_rows = LT;
+            dn.w_cols = F;
+            dn.act = sb_xq_h_;
+            dn.act_rows = bt.pair_cnt;
+            dn.ids = nullptr;
+            dn.dst_ids = sb_iota_;
+            dn.dst = sb_out_;
+            dn.ld_dst = LT;
+            mx::run(dn, st);
+        } else {
+            mmq::quantize(lat, sb_tok_, sb_xq_lat_, bt.ut, LT, LT, bt.pair_cnt, st);
+            mmq::Product up;
+            up.type = bt.ut;
+            up.w_ptrs = sb_up_ptrs_d_[slot];
+            up.w_rows = F;
+            up.w_cols = LT;
+            up.n = G;
+            up.xq = sb_xq_lat_;
+            up.bounds = sb_bounds_d_[slot];
+            up.ids = sb_iota_;
+            up.total_rows = bt.pair_cnt;
+            up.max_rows = bt.max_cnt;
+            up.dst = sb_h_;
+            up.ld_dst = F;
+            mmq_->run(up, st);
+            mmq::relu2_quantize(sb_h_, sb_xq_h_, bt.dt, bt.pair_cnt, F, g.clamp, st);
+            mmq::Product dn;
+            dn.type = bt.dt;
+            dn.w_ptrs = sb_dn_ptrs_d_[slot];
+            dn.w_rows = LT;
+            dn.w_cols = F;
+            dn.n = G;
+            dn.xq = sb_xq_h_;
+            dn.bounds = sb_bounds_d_[slot];
+            dn.ids = sb_iota_;
+            dn.total_rows = bt.pair_cnt;
+            dn.max_rows = bt.max_cnt;
+            dn.dst = sb_out_;
+            dn.ld_dst = LT;
+            mmq_->run(dn, st);
+        }
+        hybrid_weighted_add(sb_out_, sb_dst_, rw, bt.pair_cnt, K, LT, sum_lat, st);
+        cudaEventRecord(done_[slot], st);
+    };
+
+    // Kick off first RAM sub-batch copy before running VRAM homes so PCIe overlaps with FP8 tensor cores.
+    if (!ram_plan.empty()) issue_copy(0);
+    for (const Batch& vb : vram_plan) run_batch(vb, 0, false);
+    for (size_t i = 0; i < ram_plan.size(); ++i) {
+        if (i + 1 < ram_plan.size()) issue_copy(i + 1);
+        run_batch(ram_plan[i], (int) (i & 1), true);
     }
 }
 

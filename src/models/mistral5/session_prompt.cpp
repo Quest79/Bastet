@@ -4,6 +4,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/kernels/router.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
 
@@ -30,6 +31,13 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
             return false;
         }
         return forward(tokens, rows, pos0, 0, embeds ? w_.hn : nullptr, err);
+    }
+    if (prompt_->hybrid_active()) {
+        const int R = prompt_->hybrid_micro_rows();
+        int T = std::min(rows, prompt_->hybrid_chunk_rows());
+        if (T > R && (T % R) > 0 && (T % R) <= kRows) T -= (T % R);
+        rows = T;
+        return hybrid_prefill(tokens, embeds, T, pos0, err);
     }
     // a pass of S chunks of R rows, run block by block so that each layer's staged experts serve every chunk of it; a
     // chunk's rows, states and caches go as they would one chunk after the other
@@ -105,6 +113,150 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
         return false;
     }
     win_pos_ = pos0 + rows;
+    win_rows_ = 0;
+    return check(err);
+}
+
+// Hybrid GPU prefill over T rows (IQ4_NL/IQ4_XS dense + mixed MXFP4/Q3_K/Q2_K experts): runs non-MoE blocks in micro-chunks
+// of R rows, and splits each MoE block into Phase A (route all T rows), Phase B (one double-buffered sweep of the layer's
+// experts across all T rows), and Phase C (mixer + shared expert + combine routed experts).
+bool Session::hybrid_prefill(const int32_t* tokens, const float* embeds, int& T, int64_t pos0, std::string& err) {
+    namespace bk = basalt::kernels;
+    const int E = g_.n_embd, LT = g_.n_latent, K = g_.n_used;
+    const int R = prompt_->hybrid_micro_rows();
+    Work& w = prompt_->work();
+    const auto load_s = [&](int r0, int n) -> float* {
+        if (float* d = prompt_->hybrid_streams_dev(r0)) return d;
+        prompt_->hybrid_load_streams(r0, n, w.streams, stream_);
+        return w.streams;
+    };
+    const auto store_s = [&](int r0, int n, const float* src) {
+        if (!prompt_->hybrid_streams_dev(r0)) prompt_->hybrid_store_streams(r0, n, src, stream_);
+    };
+    try {
+        for (int r0 = 0; r0 < T; r0 += R) {
+            const int n = std::min(R, T - r0);
+            float* s_dst = prompt_->hybrid_streams_dev(r0) ? prompt_->hybrid_streams_dev(r0) : w.streams;
+            if (embeds) {
+                cudaMemcpyAsync(w.hn, embeds + (size_t) r0 * E, (size_t) n * E * 4, cudaMemcpyHostToDevice, stream_);
+                replicate_streams(w.hn, n, E, s_dst, stream_);
+            } else {
+                m_.embed_chunk_streams(tokens ? tokens + r0 : nullptr, n, s_dst, stream_);
+            }
+            store_s(r0, n, s_dst);
+        }
+        const auto& blocks = m_.blocks();
+        bool stopped = false;
+        for (size_t bi = 0; bi < blocks.size(); ++bi) {
+            if (stop_ && *stop_ && bi > 0 && bi % kStopEvery == 0) {
+                cudaStreamSynchronize(stream_);
+                if ((*stop_)()) {
+                    stopped = true;
+                    break;
+                }
+            }
+            const BlockWeights& b = blocks[bi];
+            if (b.b.kind == Kind::Mlp) {
+                for (int r0 = 0; r0 < T; r0 += R) {
+                    const int n = std::min(R, T - r0);
+                    float* sr = load_s(r0, n);
+                    const StreamRead rd{b.ffn.read, b.ffn_norm, w.xf, nullptr};
+                    stream_step(sr, nullptr, nullptr, nullptr, nullptr, g_.max_forget, &rd, 1, g_.rms_eps, n, E, stream_);
+                    prompt_->mlp(b.up, b.down, w.xf, n, w.upd, stream_);
+                    stream_step(sr, w.upd, nullptr, b.ffn.write, b.ffn.retain, g_.max_forget, nullptr, 0, g_.rms_eps, n, E,
+                                stream_);
+                    store_s(r0, n, sr);
+                }
+                continue;
+            }
+            if (b.moe.layer < 0) {
+                for (int r0 = 0; r0 < T; r0 += R) {
+                    const int n = std::min(R, T - r0);
+                    float* sr = load_s(r0, n);
+                    const StreamRead rd{b.attn.read, b.attn_norm, w.xa, nullptr};
+                    stream_step(sr, nullptr, nullptr, nullptr, nullptr, g_.max_forget, &rd, 1, g_.rms_eps, n, E, stream_);
+                    if (b.b.kind == Kind::Gdp) gdp(w, b, n, false, false);
+                    else {
+                        prompt_->stage(nullptr, n, pos0 + r0, stream_);
+                        sdsa(w, b.sdsa, caches_[(size_t) b.state], w.xa, n, w.io + w.R, keys_of(pos0 + r0 + n - 1), w.upd,
+                             false, b.state);
+                    }
+                    stream_step(sr, w.upd, nullptr, b.attn.write, b.attn.retain, g_.max_forget, nullptr, 0, g_.rms_eps, n, E,
+                                stream_);
+                    store_s(r0, n, sr);
+                }
+                continue;
+            }
+            // Phase A: route and project all T tokens into latent space.
+            bk::RouterArgs ra;
+            ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = K, ra.weight_scale = g_.routed_scale;
+            ra.gate = bk::RouterGate::Sigmoid;
+            ra.alive = m_.alive_tab(b.moe.layer);
+            for (int r0 = 0; r0 < T; r0 += R) {
+                const int n = std::min(R, T - r0);
+                float* sr = load_s(r0, n);
+                const StreamRead rd{b.moe.read, b.moe.norm, w.xr, nullptr};
+                stream_step(sr, nullptr, nullptr, nullptr, nullptr, g_.max_forget, &rd, 1, g_.rms_eps, n, E, stream_);
+                prompt_->route(w.xr, n, b.moe.router.w, b.moe.bias, ra, b.moe.lat_down.w, w.rlog,
+                               prompt_->hybrid_ids() + (size_t) r0 * K, prompt_->hybrid_rw() + (size_t) r0 * K,
+                               prompt_->hybrid_lat() + (size_t) r0 * LT, stream_);
+            }
+            // Phase B: one double-buffered sweep of layer b.moe.layer's experts over all T tokens.
+            prompt_->hybrid_experts(b.moe.layer, prompt_->hybrid_lat(), prompt_->hybrid_ids(), prompt_->hybrid_rw(), T,
+                                    prompt_->hybrid_sum_lat(), stream_);
+            // Phase C: mixer, shared expert, combine routed experts, update residual streams.
+            for (int r0 = 0; r0 < T; r0 += R) {
+                const int n = std::min(R, T - r0);
+                float* sr = load_s(r0, n);
+                const StreamRead rda{b.attn.read, b.attn_norm, w.xa, nullptr};
+                stream_step(sr, nullptr, nullptr, nullptr, nullptr, g_.max_forget, &rda, 1, g_.rms_eps, n, E, stream_);
+                if (b.b.kind == Kind::Gdp) gdp(w, b, n, false, false);
+                else {
+                    prompt_->stage(nullptr, n, pos0 + r0, stream_);
+                    sdsa(w, b.sdsa, caches_[(size_t) b.state], w.xa, n, w.io + w.R, keys_of(pos0 + r0 + n - 1), w.upd,
+                         false, b.state);
+                }
+                const StreamRead rdf{b.ffn.read, b.ffn_norm, w.xf, nullptr};
+                stream_step(sr, w.upd, nullptr, b.attn.write, b.attn.retain, g_.max_forget, &rdf, 1, g_.rms_eps, n, E,
+                            stream_);
+                shared_expert(w, b.moe, w.xf, n, w.upd, false);
+                rms_norm_rows(prompt_->hybrid_sum_lat() + (size_t) r0 * LT, n, LT, b.moe.lat_norm, g_.rms_eps, w.latn,
+                              stream_);
+                prompt_->bf16(b.moe.lat_up.w, E, LT, w.latn, n, w.routed, E, stream_);
+                stream_step(sr, w.upd, w.routed, b.ffn.write, b.ffn.retain, g_.max_forget, nullptr, 0, g_.rms_eps, n, E,
+                            stream_);
+                store_s(r0, n, sr);
+            }
+        }
+        if (stopped) {
+            cudaStreamSynchronize(stream_);
+            T = 0;
+            return true;
+        }
+        if (m_.mtp()) {
+            for (int r0 = 0; r0 < T; r0 += R) {
+                const int n = std::min(R, T - r0);
+                const int64_t p0 = pos0 + r0;
+                float* sr = load_s(r0, n);
+                const StreamRead read{m_.readout(), m_.output_norm(), w.hn, nullptr};
+                stream_step(sr, nullptr, nullptr, nullptr, nullptr, g_.max_forget, &read, 1, g_.rms_eps, n, E, stream_);
+                const int32_t* tk = tokens ? tokens + r0 : nullptr;
+                std::vector<int32_t> next((size_t) n);
+                for (int i = 0; i < n; ++i) next[(size_t) i] = tk ? tk[i] : g_.img_token;
+                if (p0 > 0 && mtp_next_ == p0 - 1) {
+                    cudaMemcpyAsync(ds_.w.hn, h_last_, (size_t) E * 4, cudaMemcpyDeviceToDevice, stream_);
+                    if (!mtp_history(w_, p0 - 1, 1, next.data(), ds_.w.hn, err)) return false;
+                }
+                if (n > 1 && !mtp_history(w, p0, n - 1, next.data() + 1, w.hn, err)) return false;
+                cudaMemcpyAsync(h_last_, w.hn + (size_t) (n - 1) * E, (size_t) E * 4, cudaMemcpyDeviceToDevice, stream_);
+                mtp_next_ = p0 + n - 1;
+            }
+        }
+    } catch (const std::exception& e) {
+        err = e.what();
+        return false;
+    }
+    win_pos_ = pos0 + T;
     win_rows_ = 0;
     return check(err);
 }
