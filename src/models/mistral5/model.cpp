@@ -663,11 +663,9 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
     if (any_v8 || dense_iq4()) {
         // v8 mixed-precision and --dense-quant iq4_nl packs run decode-window prefill instead of PromptPath MXFP4
         // staging, so VRAM homes do not need to reserve PromptPath buffers or 2-layer off-card staging and avoid
-        // duplicating hot experts in RAM. Keep 1024 MiB *total* headroom (counting vram_reserve_mib instead of
-        // stacking on top of it) so WDDM host-VMM page tables and KV growth always keep their safe floor.
-        const uint64_t floor_b = (uint64_t) std::max(reserve_mib_, 0) * kMiB;
-        const uint64_t wddm_total = 1024ull << 20;
-        res.homes = need + (wddm_total > floor_b ? wddm_total - floor_b : 0);
+        // duplicating hot experts in RAM. Honour --vram-reserve-mib directly with no hidden 1024 MiB override so
+        // the operator controls VRAM headroom (raise --vram-reserve-mib if WDDM KV mapping needs more room).
+        res.homes = need;
         res.per_off = 0;
         res.beside_homes = res.homes > kModuleRoom ? res.homes - kModuleRoom : 0;
     } else {
@@ -724,7 +722,7 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
         const size_t vh_bytes = basalt::kernels::mx_screen_bytes((int) pack_.geo.n_embd, head_.rows);
         size_t fr = 0, tot = 0;
         basalt::core::gpu_mem_info(&fr, &tot);
-        const uint64_t keep = (uint64_t) std::max(reserve_mib_, 400) * kMiB + (384ull << 20);
+        const uint64_t keep = (uint64_t) std::max(reserve_mib_, 0) * kMiB + kModuleRoom;
         if (fr >= vh_bytes + keep) {
             if (uint8_t* p = (uint8_t*) device_buf(vh_bytes)) {
                 main_head_screen_ = p;
