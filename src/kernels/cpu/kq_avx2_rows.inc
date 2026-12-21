@@ -608,8 +608,15 @@ void rows_nt(int type, const uint8_t* w, size_t row_bytes, int n, const void* co
     switch (type) {
         case GGML_TYPE_Q2_K:
 #if defined(BASALT_KQ_AVX512_VNNI) && BASALT_KQ_AVX512_VNNI
-            if (n / QK_K > 0 && (n / QK_K) * NT <= 128) {
-                q2k_rows_packed_avx512<NT>(w, row_bytes, n / QK_K, act, out, r0, r1);
+            if (const int nb = n / QK_K; nb > 0 && nb * NT <= 128) {
+                if constexpr (NT == 1) {
+                    if (nb <= 4) {
+                        q2k_rows_packed_avx512<NT, 4, 2>(w, row_bytes, nb, act, out, r0, r1);
+                        break;
+                    }
+                }
+                if (nb * NT <= 16) q2k_rows_packed_avx512<NT, 16, 1>(w, row_bytes, nb, act, out, r0, r1);
+                else q2k_rows_packed_avx512<NT, 128, 1>(w, row_bytes, nb, act, out, r0, r1);
                 break;
             }
 #endif

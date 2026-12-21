@@ -78,8 +78,9 @@ struct TierExperts::Impl {
     int32_t* ids_dev = nullptr;
     float* out_m = nullptr;
     float* out_dev = nullptr;
-    uint8_t* acts = nullptr;             // [rows_cap][kNativeActBytes]
-    std::vector<uint8_t> quant;          // [rows_cap] a row with a pair off the card
+    static constexpr int kActSlots = 4;
+    uint8_t* acts = nullptr;             // [kActSlots][rows_cap][kNativeActBytes]
+    std::vector<uint8_t> quant;          // [kActSlots * rows_cap] a row with a pair off the card
     std::vector<int32_t> uniq;           // [pairs] a layer's distinct choices
     std::vector<cpu::ExpertJobMulti> jobs;
     std::vector<uint8_t> job_file;       // [pairs] 1 if jobs[j].blob is file-backed (mmap)
@@ -230,8 +231,8 @@ struct TierExperts::Impl {
                 if (quant[(size_t) r]) cpu::native_quant_act(f, x_m + (size_t) r * width, acts + (size_t) r * cpu::kNativeActBytes);
             run_cpu_jobs(nj, f);
         } else {
-            // v8 mixed-precision layer: group CPU jobs by activation format (gu_act).
-            // MXFP4 and Q2_0 share GGML_TYPE_Q8_0, so they run together in ONE pool batch.
+            // v8 mixed-precision layer: batch all non-EXL3/STQ experts that fit in kActSlots activation formats
+            // (e.g. MXFP4/Q8_0 and Q2_K/Q8_K) into ONE pool wave so spilled hot experts do not add an extra barrier.
             std::fill_n(done_buf.begin(), (size_t) n, (uint8_t) 0);
             for (int p0 = 0; p0 < n; ++p0) {
                 if (done_buf[(size_t) p0]) continue;
@@ -241,6 +242,10 @@ struct TierExperts::Impl {
                     continue;
                 }
                 const cpu::NativeFmt& f0 = tier->fmt_at(layer, e0);
+                const bool f0_f32 = f0.gu_act == cpu::kNativeActF32;
+                int slot_act[kActSlots] = {-1, -1, -1, -1};
+                const cpu::NativeFmt* slot_fmt[kActSlots] = {};
+                int n_slots = 0;
                 std::fill(job_of.begin(), job_of.end(), -1);
                 std::fill(quant.begin(), quant.end(), 0);
                 int nj = 0;
@@ -252,7 +257,21 @@ struct TierExperts::Impl {
                         continue;
                     }
                     const cpu::NativeFmt& fi = tier->fmt_at(layer, e);
-                    if (fi.gu_act != f0.gu_act) continue;
+                    if (f0_f32) {
+                        if (fi.gu_act != f0.gu_act) continue;
+                    } else if (fi.gu_act == cpu::kNativeActF32 || fi.n_embd != f0.n_embd || fi.n_ff != f0.n_ff) {
+                        continue;
+                    }
+                    int slot = -1;
+                    for (int s = 0; s < n_slots; ++s) {
+                        if (slot_act[s] == fi.gu_act) { slot = s; break; }
+                    }
+                    if (slot < 0) {
+                        if (n_slots >= kActSlots) continue;
+                        slot = n_slots++;
+                        slot_act[slot] = fi.gu_act;
+                        slot_fmt[slot] = &fi;
+                    }
                     done_buf[(size_t) p] = 1;
                     int& j = job_of[(size_t) e];
                     if (j < 0 || jobs[(size_t) j].nt == cpu::MAXT) {
@@ -263,12 +282,16 @@ struct TierExperts::Impl {
                         job_file[(size_t) j] = on_file[base + e];
                     }
                     cpu::ExpertJobMulti& job = jobs[(size_t) j];
-                    job.nact[job.nt] = acts + (size_t) r * cpu::kNativeActBytes;
+                    const size_t aoff = ((size_t) slot * rows_cap + r) * cpu::kNativeActBytes;
+                    job.nact[job.nt] = acts + aoff;
                     job.out[job.nt++] = out_m + (size_t) p * width;
-                    quant[(size_t) r] = 1;
+                    quant[(size_t) slot * rows_cap + r] = 1;
                 }
-                for (int r = 0; r < rows; ++r)
-                    if (quant[(size_t) r]) cpu::native_quant_act(f0, x_m + (size_t) r * width, acts + (size_t) r * cpu::kNativeActBytes);
+                for (int s = 0; s < n_slots; ++s)
+                    for (int r = 0; r < rows; ++r)
+                        if (quant[(size_t) s * rows_cap + r])
+                            cpu::native_quant_act(*slot_fmt[s], x_m + (size_t) r * width,
+                                                  acts + ((size_t) s * rows_cap + r) * cpu::kNativeActBytes);
                 run_cpu_jobs(nj, f0);
             }
         }
@@ -502,7 +525,7 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
         p.prof_rank_w.assign((size_t) m.pack().experts.size() * g.n_expert, 0);
     }
     p.pairs = rows_cap * g.n_used;
-    p.quant.assign((size_t) rows_cap, 0);
+    p.quant.assign((size_t) Impl::kActSlots * rows_cap, 0);
     p.row_kept.assign((size_t) rows_cap, 0);
     p.before.assign((size_t) p.pairs, 0);
     p.kind.assign((size_t) p.pairs, 0);
@@ -518,7 +541,7 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     p.job_file.assign((size_t) p.pairs, 0);
     p.done_buf.assign((size_t) p.pairs, 0);
     p.job_of.assign((size_t) g.n_expert, -1);
-    p.acts = (uint8_t*) platform::alloc_aligned((size_t) rows_cap * cpu::kNativeActBytes, 64);
+    p.acts = (uint8_t*) platform::alloc_aligned((size_t) Impl::kActSlots * rows_cap * cpu::kNativeActBytes, 64);
     const unsigned mapped = cudaHostAllocMapped | cudaHostAllocPortable;
     if (!p.acts || cudaMalloc(&p.d_tab, 2 * tab_n * sizeof(unsigned long long)) != cudaSuccess ||
         cudaHostAlloc((void**) &p.h_tab, 2 * tab_n * sizeof(unsigned long long), cudaHostAllocDefault) != cudaSuccess ||
