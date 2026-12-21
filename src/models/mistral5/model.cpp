@@ -356,7 +356,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     // (idea from #3131 by Amekn)
     if (pack_.geo.mtp_layers == 0 || req.spec < 2) pack_.experts.resize((size_t) pack_.geo.n_moe);
     cudaGetDevice(&device_);
-    kv_ = req.kv == "int8" ? KvFmt::Int8 : KvFmt::Fp8;
+    kv_ = req.kv == "int8" ? KvFmt::Int8 : req.kv == "nvfp4" ? KvFmt::Nvfp4 : KvFmt::Fp8;
     const Geometry& g = pack_.geo;
     auto fail = [&](const std::string& e) { return model::Result{model::Status::Error, "mistral5: " + e}; };
     if (req.gpus.cards.size() > 1 && req.gpus.mode != program::GpuMode::Peer)
@@ -565,7 +565,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
                       (double) weight_bytes_ / (double) kGiB, (double) on_card / (double) kGiB,
                       (long long) (tier_->gpu_slots() / layers), g.n_expert, (double) tier_->ram_bytes() / (double) kGiB,
                       (double) V * E * 2 / (double) kGiB, (long long) ctx_,
-                      kv_ == KvFmt::Fp8 ? "fp8" : "int8", mtp_ ? (", MTP drafts " + std::to_string(drafts_)).c_str() : "");
+                      kv_ == KvFmt::Fp8 ? "fp8" : kv_ == KvFmt::Nvfp4 ? "nvfp4" : "int8", mtp_ ? (", MTP drafts " + std::to_string(drafts_)).c_str() : "");
     return {};
 }
 
@@ -663,8 +663,11 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
     if (any_v8 || dense_iq4()) {
         // v8 mixed-precision and --dense-quant iq4_nl packs run decode-window prefill instead of PromptPath MXFP4
         // staging, so VRAM homes do not need to reserve PromptPath buffers or 2-layer off-card staging and avoid
-        // duplicating hot experts in RAM. Keep 1280 MiB extra headroom for WDDM host-VMM page tables and KV growth.
-        res.homes = need + (1280ull << 20);
+        // duplicating hot experts in RAM. Keep 1024 MiB *total* headroom (counting vram_reserve_mib instead of
+        // stacking on top of it) so WDDM host-VMM page tables and KV growth always keep their safe floor.
+        const uint64_t floor_b = (uint64_t) std::max(reserve_mib_, 0) * kMiB;
+        const uint64_t wddm_total = 1024ull << 20;
+        res.homes = need + (wddm_total > floor_b ? wddm_total - floor_b : 0);
         res.per_off = 0;
         res.beside_homes = res.homes > kModuleRoom ? res.homes - kModuleRoom : 0;
     } else {
@@ -714,6 +717,27 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
     if (head_screen_) {   // the draft head is on the card now
         basalt::kernels::mx_screen_pack(draft_head().w, (int) pack_.geo.n_embd, draft_head().rows, head_screen_, nullptr);
         if (cudaDeviceSynchronize() != cudaSuccess) return {model::Status::Error, "mistral5: the draft head's copy failed"};
+    }
+    const char* vh_env = std::getenv("BASALT_M5_VHEAD");
+    const bool vh_want = !(vh_env && vh_env[0] == '0' && vh_env[1] == '\0');
+    if (vh_want && head_.quant == DenseQuant::Mxfp8 && basalt::kernels::mx_screen_supported((int) pack_.geo.n_embd)) {
+        const size_t vh_bytes = basalt::kernels::mx_screen_bytes((int) pack_.geo.n_embd, head_.rows);
+        size_t fr = 0, tot = 0;
+        basalt::core::gpu_mem_info(&fr, &tot);
+        const uint64_t keep = (uint64_t) std::max(reserve_mib_, 400) * kMiB + (384ull << 20);
+        if (fr >= vh_bytes + keep) {
+            if (uint8_t* p = (uint8_t*) device_buf(vh_bytes)) {
+                main_head_screen_ = p;
+                basalt::kernels::mx_screen_pack(head_.w, (int) pack_.geo.n_embd, head_.rows, main_head_screen_, nullptr);
+                if (cudaDeviceSynchronize() != cudaSuccess)
+                    return {model::Status::Error, "mistral5: the output head's 2-bit copy failed"};
+                basalt::log::info("basalt mistral5", "output head 2-stage proxy (mx_screen_logits): %.0f MiB on card (%.0f MiB left free)",
+                                  (double) vh_bytes / 1048576.0, (double) (fr - vh_bytes) / 1048576.0);
+            }
+        } else {
+            basalt::log::info("basalt mistral5", "output head 2-stage proxy skipped (needs %.0f MiB + %.0f MiB headroom, %.0f MiB free)",
+                              (double) vh_bytes / 1048576.0, (double) keep / 1048576.0, (double) fr / 1048576.0);
+        }
     }
     if (!shared_init(err)) return {model::Status::Error, "mistral5: " + err};
     for (int i = 0; i < slots_; ++i) {

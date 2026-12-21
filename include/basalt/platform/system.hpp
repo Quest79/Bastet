@@ -40,6 +40,11 @@ bool keep_full_speed();
 /// for it (`start /low`) keeps it. Returns whether anything was raised; false on every other OS.
 bool leave_background_priority();
 
+/// Raises a below-normal or normal Windows process to above-normal CPU priority (and normal memory priority if low) so
+/// background desktop activity steals less time from the CPU expert pool. Leaves an idle priority class untouched.
+/// Returns whether priority was raised; false on every other OS.
+bool raise_above_normal_priority();
+
 /// Whether the GPU driver pages device memory out to system memory when a card is full, so that an allocation past
 /// the end succeeds and the work using it stalls, instead of failing the allocation.
 bool gpu_memory_pages();

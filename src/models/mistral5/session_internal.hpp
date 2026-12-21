@@ -91,6 +91,7 @@ struct BatchScratch {
     Work solo;
     Drafts draft;                 // its scratch only: each session keeps its io, its picks' log probabilities and its graphs
     float* lp = nullptr;          // row_logprobs' scratch of kRows rows
+    void* head_scr = nullptr;     // exact 2-stage output head's scratch (mx_screen_logits)
     Work w;
     float* logits = nullptr;      // [rows][V]
     int32_t* io_h = nullptr;      // pinned [kStage][2][rows]

@@ -6,6 +6,7 @@
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/route_lossy.hpp"
@@ -447,7 +448,17 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         return;
     }
     if (window) cudaMemcpyAsync(tap_, w.hn, (size_t) rows * E * 4, cudaMemcpyDeviceToDevice, stream_);
-    if (head > 0) mx8(w, m_.head(), w.hn + (size_t) (rows - head) * E, head, logits_);
+    if (head > 0) {
+        if (head <= 2 && m_.main_head_screen() && m_.head().quant == DenseQuant::Mxfp8) {
+            for (int r = 0; r < head; ++r) {
+                bk::native_quantize_q8_1(w.hn + (size_t) (rows - head + r) * E, w.xq, E, 1, stream_);
+                bk::mx_screen_logits(m_.main_head_screen(), m_.head().w, w.xq, E, m_.head().rows,
+                                     m_.batch().head_scr, logits_ + (size_t) r * g_.n_vocab, stream_);
+            }
+        } else {
+            mx8(w, m_.head(), w.hn + (size_t) (rows - head) * E, head, logits_);
+        }
+    }
     if (window) cudaMemcpyAsync(tap_, w.hn, (size_t) rows * E * 4, cudaMemcpyDeviceToDevice, stream_);
 }
 

@@ -41,11 +41,14 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
     // cells leave it takes back (a prompt's lend stays until the prompt ends)
     core::ExpertTier* const tier = m_.tier();
     bool lent = false;
+    bool elastic_tried = false;
     for (int attempt = 0;; ++attempt) {
         bool short_pool = false;
         std::string e;
         const uint64_t prompt_room = m_.prompt_room();   // read again each attempt: ending the prompt frees its buffers
-        if (pk_.back(positions, pool, stream_, short_pool, e, tier->free_floor() + prompt_room)) break;
+        const uint64_t base_keep = tier->free_floor() + prompt_room;
+        const uint64_t keep_free = elastic_tried ? std::min<uint64_t>(base_keep, 256ull << 20) : base_keep;
+        if (pk_.back(positions, pool, stream_, short_pool, e, keep_free)) break;
         bool pool_short = false;
         {
             const std::lock_guard<std::mutex> lk(pool.mu);
@@ -57,6 +60,12 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
             return false;
         }
         if (tier->frozen() || attempt == 3) {
+            if (!elastic_tried && base_keep > (256ull << 20)) {
+                elastic_tried = true;
+                basalt::log::warn("basalt mistral5", "elastic KV rescue: relaxing keep-free %.0f -> 256 MiB to grow to %lld positions",
+                                  (double) base_keep / 1048576.0, (long long) positions);
+                continue;
+            }
             if (lent && !take_back(err)) return false;
             refused = true;
             size_t fr = 0, tot = 0;

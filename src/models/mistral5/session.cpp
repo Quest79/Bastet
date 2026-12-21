@@ -212,6 +212,7 @@ uint64_t batch_bytes(const Geometry& g, int rows, int64_t context) {
     Drafts d;
     lay_drafts(d, g, context, count);
     count(lp_floats(g) * 4);
+    count(bk::mx_screen_scratch_bytes(g.n_vocab));
     if (rows > 0) {
         lay_work(w, g, rows, context, count, true);
         count((size_t) rows * g.n_vocab * 4);
@@ -243,6 +244,7 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int64_t context, i
     lay_work(b.solo, g, kRows, context, a);
     if (mtp) lay_drafts(b.draft, g, context, a);
     b.lp = (float*) a(lp_floats(g) * 4);
+    b.head_scr = a(bk::mx_screen_scratch_bytes(g.n_vocab));
     if (ok && rows > 0) {
         lay_work(b.w, g, rows, context, a, true);
         b.logits = (float*) a((size_t) rows * g.n_vocab * 4);

@@ -26,5 +26,10 @@ void mx_screen_pack_rows(const void* head_mxfp8, int n_in, int64_t n_rows, int64
 /// Capturable.
 void mx_screen_top1(const void* screen, const void* head_mxfp8, const void* x_q8_1, int n_in, int64_t n_rows,
                     const int32_t* map, void* scratch, int32_t* out_id, float* out_prob, float* out_logprob, void* stream);
+/// Exact 2-stage output head for one q8_1 column: writes 2-bit approximate logits across all `n_rows`, then overwrites
+/// the top candidate rows (up to 64 within px::kDelta of the approximate max) with exact native_mxfp8_mmvq_rows bits.
+/// Capturable.
+void mx_screen_logits(const void* screen, const void* head_mxfp8, const void* x_q8_1, int n_in, int64_t n_rows,
+                      void* scratch, float* y, void* stream);
 
 }  // namespace basalt::kernels

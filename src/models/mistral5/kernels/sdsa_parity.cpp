@@ -770,6 +770,107 @@ void run_microbenches(cudaStream_t st) {
 
 }  // namespace
 
+void test_nvfp4_kv_parity(cudaStream_t st) {
+    constexpr int kH = 16, kTop = 2048;
+    const int64_t n_keys = 128;
+    const float scale = 1.0f / std::sqrt((float) kSdsaHeadDim);
+    const int64_t ld_q = (int64_t) kH * kSdsaHeadDim + 2 * kSdsaHeadDim;
+    const int64_t cs = (int64_t) (kv_row_bytes(KvFmt::Nvfp4) + kIdxRowBytes);   // 420 B: intentionally non-16B-aligned
+    expect(kv_row_bytes(KvFmt::Nvfp4) == 288, "nvfp4 kv_row_bytes == 288");
+
+    auto qkv_raw = rnd((size_t) n_keys * ld_q, -1.5f, 1.5f, 701);
+    std::vector<int32_t> pos_h((size_t) n_keys);
+    std::iota(pos_h.begin(), pos_h.end(), 0);
+    float* d_qkv = dev(qkv_raw);
+    int32_t* d_pos = dev(pos_h);
+
+    SdsaCache c_nv4{};
+    c_nv4.fmt = KvFmt::Nvfp4;
+    c_nv4.cs = cs;
+    c_nv4.kv = zeros<uint8_t>((size_t) n_keys * (size_t) cs);
+    SdsaCache c_bf16{};
+    c_bf16.fmt = KvFmt::Bf16;
+    c_bf16.kv = zeros<uint8_t>((size_t) n_keys * kv_row_bytes(KvFmt::Bf16));
+
+    const int64_t qd = (int64_t) kH * kSdsaHeadDim;
+    kv_store(d_qkv + qd, d_qkv + qd + kSdsaHeadDim, ld_q, d_pos, (int) n_keys, c_nv4, st);
+    kv_store(d_qkv + qd, d_qkv + qd + kSdsaHeadDim, ld_q, d_pos, (int) n_keys, c_bf16, st);
+
+    std::vector<int32_t> sel_h(1 * kTop, 0);
+    int32_t* d_sel = dev(sel_h);
+    int32_t* d_last = dev(std::vector<int32_t>{(int32_t) (n_keys - 1)});
+    void* d_scr = zeros<uint8_t>(attn_scratch_bytes(1, kH, kTop, n_keys));
+    float* d_out_nv4 = zeros<float>((size_t) qd);
+    float* d_out_bf16 = zeros<float>((size_t) qd);
+    float* d_out_rows = zeros<float>((size_t) qd);
+
+    sdsa_attend(d_qkv + (size_t) (n_keys - 1) * ld_q, ld_q, d_last, d_sel, 1, kH, kTop, scale, c_nv4, n_keys, d_scr, d_out_nv4, st);
+    sdsa_attend_rows(d_qkv + (size_t) (n_keys - 1) * ld_q, ld_q, d_last, d_sel, 1, kH, kTop, scale, c_nv4, d_out_rows, st);
+    sdsa_attend(d_qkv + (size_t) (n_keys - 1) * ld_q, ld_q, d_last, d_sel, 1, kH, kTop, scale, c_bf16, n_keys, d_scr, d_out_bf16, st);
+    ck(cudaStreamSynchronize(st), "nvfp4 sync");
+
+    const auto o_nv4 = host(d_out_nv4, (size_t) qd);
+    const auto o_rows = host(d_out_rows, (size_t) qd);
+    const auto o_bf16 = host(d_out_bf16, (size_t) qd);
+    double max_rows_diff = 0.0, sq_err = 0.0, sq_ref = 0.0;
+    for (int i = 0; i < (int) qd; ++i) {
+        max_rows_diff = std::max(max_rows_diff, (double) std::fabs(o_nv4[i] - o_rows[i]));
+        const double d = (double) o_nv4[i] - (double) o_bf16[i];
+        sq_err += d * d;
+        sq_ref += (double) o_bf16[i] * (double) o_bf16[i];
+    }
+    const double rel_l2 = std::sqrt(sq_err / std::max(sq_ref, 1e-12));
+    // Verify exact NVFP4 pack/unpack layout (E2M1 nibbles + E4M3 group scales) against CPU fp64 attention.
+    const auto kv_raw = host(c_nv4.kv, (size_t) n_keys * (size_t) cs);
+    auto host_e2m1 = [](uint8_t c) -> double {
+        static constexpr double kMag[8] = {0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0};
+        return (c & 8u) ? -kMag[c & 7u] : kMag[c & 7u];
+    };
+    std::vector<double> dk((size_t) n_keys * kSdsaHeadDim), dv((size_t) n_keys * kSdsaHeadDim);
+    for (int64_t t = 0; t < n_keys; ++t) {
+        const uint8_t* row = kv_raw.data() + (size_t) t * (size_t) cs;
+        for (int g = 0; g < kSdsaHeadDim / 16; ++g) {
+            const double sk = host_e4m3(row[kSdsaHeadDim + g]);
+            const double sv = host_e4m3(row[kSdsaHeadDim + kSdsaHeadDim / 16 + g]);
+            for (int j = 0; j < 8; ++j) {
+                const uint8_t bk = row[g * 8 + j];
+                const uint8_t bv = row[kSdsaHeadDim / 2 + g * 8 + j];
+                dk[(size_t) t * kSdsaHeadDim + g * 16 + 2 * j] = host_e2m1(bk & 0xFu) * sk;
+                dk[(size_t) t * kSdsaHeadDim + g * 16 + 2 * j + 1] = host_e2m1(bk >> 4) * sk;
+                dv[(size_t) t * kSdsaHeadDim + g * 16 + 2 * j] = host_e2m1(bv & 0xFu) * sv;
+                dv[(size_t) t * kSdsaHeadDim + g * 16 + 2 * j + 1] = host_e2m1(bv >> 4) * sv;
+            }
+        }
+    }
+    double max_ref_diff = 0.0;
+    const float* ql = qkv_raw.data() + (size_t) (n_keys - 1) * ld_q;
+    for (int h = 0; h < kH; ++h) {
+        std::vector<double> sc((size_t) n_keys);
+        double m = -1e300;
+        for (int64_t t = 0; t < n_keys; ++t) {
+            double dot = 0.0;
+            for (int d = 0; d < kSdsaHeadDim; ++d) dot += (double) ql[h * kSdsaHeadDim + d] * dk[(size_t) t * kSdsaHeadDim + d];
+            sc[(size_t) t] = dot * scale;
+            m = std::max(m, sc[(size_t) t]);
+        }
+        double Z = 0.0;
+        for (int64_t t = 0; t < n_keys; ++t) { sc[(size_t) t] = std::exp(sc[(size_t) t] - m); Z += sc[(size_t) t]; }
+        for (int d = 0; d < kSdsaHeadDim; ++d) {
+            double acc = 0.0;
+            for (int64_t t = 0; t < n_keys; ++t) acc += sc[(size_t) t] * dv[(size_t) t * kSdsaHeadDim + d];
+            max_ref_diff = std::max(max_ref_diff, std::fabs((double) o_nv4[h * kSdsaHeadDim + d] - acc / Z));
+        }
+    }
+    std::printf("nvfp4 KV (cs=420): attend vs fp64_ref max_abs=%.3e, vs rows max_abs=%.3e, vs bf16 rel_l2=%.4f\n",
+                max_ref_diff, max_rows_diff, rel_l2);
+    expect(max_ref_diff < 2e-3, "nvfp4 sdsa_attend matches exact CPU fp64 reference");
+    expect(max_rows_diff < 2e-3, "nvfp4 sdsa_attend matches sdsa_attend_rows");
+
+    for (void* p : {(void*) d_qkv, (void*) d_pos, (void*) c_nv4.kv, (void*) c_bf16.kv, (void*) d_sel, (void*) d_last, d_scr,
+                    (void*) d_out_nv4, (void*) d_out_bf16, (void*) d_out_rows})
+        cudaFree(p);
+}
+
 int main(int argc, char** argv) {
     bool do_bench = false;
     for (int i = 1; i < argc; ++i)
@@ -782,6 +883,7 @@ int main(int argc, char** argv) {
     test_idx_topk_parity(st);
     test_idx_topk_mixed_depth(st);
     test_attend_and_q8_parity(st);
+    test_nvfp4_kv_parity(st);
     if (do_bench) {
         run_microbenches(st);
         bench_idx_topk_depth(st);

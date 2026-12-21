@@ -74,8 +74,8 @@ public:
     bool pooled_slots(const program::CommonOptions&) const override { return true; }
     // a prompt reads alone or between the slots' windows: its path lends the expert tier the windows read
     bool reads_beside(const program::CommonOptions&) const override { return false; }
-    // --kv: the sparse attention's caches, the release's FP8 rows or int8 rows of the same size
-    model::KvFormats kv_formats() const override { return {{"fp8"}, {"int8"}}; }
+    // --kv: the sparse attention's caches, FP8 (528 B/pos/layer), INT8 (528 B), or NVFP4 (288 B; indexer stays FP8)
+    model::KvFormats kv_formats() const override { return {{"fp8"}, {"int8"}, {"nvfp4"}}; }
     // --draft-vocab: the MTP head's tokens; --dense-quant: MXFP8 or on-load IQ4_NL dense GPU weights
     bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions&, int&) const override {
         if (row.id == model::Flag::draft_vocab) {

@@ -73,6 +73,45 @@ __device__ float int8_group(const float (&x)[4], uint8_t* codes, int lane) {
     return s;
 }
 
+__device__ __forceinline__ uint8_t to_e2m1(float x) {
+    const uint8_t s = x < 0.0f ? 8u : 0u;
+    const float a = fabsf(x);
+    // Round-to-nearest-even to IEEE E2M1 magnitudes {0, 0.5, 1, 1.5, 2, 3, 4, 6}.
+    uint8_t m = 0u;
+    if (a > 0.25f) {
+        if (a < 0.75f) m = 1u;
+        else if (a <= 1.25f) m = 2u;
+        else if (a < 1.75f) m = 3u;
+        else if (a <= 2.5f) m = 4u;
+        else if (a < 3.5f) m = 5u;
+        else if (a <= 5.0f) m = 6u;
+        else m = 7u;
+    }
+    return s | m;
+}
+
+__device__ __forceinline__ float half_warp_max(float v) {
+#pragma unroll
+    for (int o = 8; o; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    return v;
+}
+
+__device__ void nvfp4_store_group(const float (&x)[4], uint8_t* codes_base, uint8_t* scales_base, int half_off, int lane) {
+    const int sub = lane >> 4, il = lane & 15;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int grp = half_off + i * 2 + sub;
+        const float amax = half_warp_max(fabsf(x[i]));
+        const uint8_t sb = (uint8_t) (to_e4m3(fminf(amax / 6.0f, 448.0f)) & 0x7Fu);
+        const float s = from_e4m3(sb);
+        const float inv = s == 0.0f ? 0.0f : 1.0f / s;
+        const uint32_t q = to_e2m1(x[i] * inv);
+        const uint32_t q_hi = __shfl_down_sync(0xffffffffu, q, 1);
+        if ((il & 1) == 0) codes_base[grp * 8 + (il >> 1)] = (uint8_t) (q | (q_hi << 4));
+        if (il == 0) scales_base[grp] = sb;
+    }
+}
+
 // A warp per (row, group of 128): groups 0, 1 the key's, 2, 3 the value's.
 __device__ void kv_store_stage(const float* __restrict__ k, const float* __restrict__ v, int64_t ld,
                                const int32_t* __restrict__ pos, uint8_t* __restrict__ cache, int64_t cs, int fmt) {
@@ -90,6 +129,11 @@ __device__ void kv_store_stage(const float* __restrict__ k, const float* __restr
             const uint32_t u = __float_as_uint(x[i]);
             b[lane + 32 * i] = (uint16_t) ((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
         }
+        return;
+    }
+    if (f == KvFmt::Nvfp4) {
+        const int part = g < 2 ? 0 : 1;
+        nvfp4_store_group(x, row + part * (kSdsaHeadDim / 2), row + kSdsaHeadDim + part * (kSdsaHeadDim / 16), (g & 1) * 8, lane);
         return;
     }
     const float s = f == KvFmt::Fp8 ? fp8_group(x, row + g * 128, lane) : int8_group(x, row + g * 128, lane);
@@ -592,6 +636,10 @@ void launch_sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const 
                 bk::launch_pdl(attend_kernel<KvFmt::Bf16>, agrid, dim3(kAttnThreads), 0, st, q, ld_q, pos, sel, heads, top_k,
                                scale, c.kv, row_kv, cs, chunks, parts, outs, r0);
                 break;
+            case KvFmt::Nvfp4:
+                bk::launch_pdl(attend_kernel<KvFmt::Nvfp4>, agrid, dim3(kAttnThreads), 0, st, q, ld_q, pos, sel, heads, top_k,
+                               scale, c.kv, row_kv, cs, chunks, parts, outs, r0);
+                break;
         }
         const dim3 mgrid((unsigned) heads, (unsigned) n);
         bk::launch_pdl(merge_kernel<Q8>, mgrid, dim3(kAttnThreads), 0, st, pos, heads, top_k, chunks, parts, outs, out,
@@ -716,6 +764,10 @@ void sdsa_attend_rows(const float* q, int64_t ld_q, const int32_t* pos, const in
         case KvFmt::Bf16:
             attend_rows_kernel<KvFmt::Bf16><<<(unsigned) rows, kAttnThreads, 0, st>>>(q, ld_q, pos, sel, heads, top_k, scale,
                                                                                       c.kv, cs, out, 0);
+            break;
+        case KvFmt::Nvfp4:
+            attend_rows_kernel<KvFmt::Nvfp4><<<(unsigned) rows, kAttnThreads, 0, st>>>(q, ld_q, pos, sel, heads, top_k, scale,
+                                                                                       c.kv, cs, out, 0);
             break;
     }
     check("sdsa_attend_rows");

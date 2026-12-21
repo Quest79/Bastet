@@ -921,6 +921,17 @@ void test_head_screen() {
         found += id == best;
         if (id == best) worst_lp = std::max(worst_lp, std::fabs(lp - (-std::log(sum))));
         if (t % 4) expect(id == best, "mx_screen_top1: a confident pick is the head's argmax");
+        if (t % 4) {
+            float* d_yl = zeros<float>(N);
+            basalt::kernels::mx_screen_logits(d_screen, d_head, d_xq, K, N, d_scr, d_yl, st);
+            cudaStreamSynchronize(st);
+            const auto yl = host(d_yl, N);
+            int lbest = 0;
+            for (int r = 1; r < N; ++r) if (yl[r] > yl[lbest]) lbest = r;
+            expect(lbest == best && std::memcmp(&yl[best], &y[best], 4) == 0,
+                   "mx_screen_logits: exact top logit bits and argmax");
+            cudaFree(d_yl);
+        }
         cudaFree(d_x);
     }
     std::printf("head screen: %d/%d picks the full head's, log prob within %.2e; listed rows %s\n", found, trials, worst_lp,

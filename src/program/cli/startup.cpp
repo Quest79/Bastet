@@ -129,8 +129,13 @@ std::optional<int> start(int argc, char** argv, std::unique_ptr<CommonOptions>& 
         basalt::log::warn("basalt", "full-speed scheduling refused: decode slows while the window is in the background");
     // a scheduled task starts its program at below-normal priority, and its pages are then the first to go to the page
     // file when memory runs short
-    if (basalt::platform::leave_background_priority())
-        basalt::log::info("basalt", "started at background priority (a scheduled task's default): raised to normal");
+    const char* no_prio = std::getenv("BASALT_NO_ABOVE_NORMAL");
+    if (no_prio && no_prio[0] == '1') {
+        if (basalt::platform::leave_background_priority())
+            basalt::log::info("basalt", "started at background priority (a scheduled task's default): raised to normal");
+    } else if (basalt::platform::raise_above_normal_priority()) {
+        basalt::log::info("basalt", "process priority raised to above normal");
+    }
     // Kernels load on first use: loading every kernel of the engine and of cuBLAS at context creation holds a few
     // hundred MiB of device memory for code that never runs.  The expert cache's sizing keeps back room for what loads
     // later (`kLazyKernelsMib`).  CUDA_MODULE_LOADING=EAGER restores the up-front load; batched serving sets it (below).
