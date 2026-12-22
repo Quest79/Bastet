@@ -1,0 +1,5 @@
+models/
+.laconic/
+__pycache__/
+*.pyc
+*.log

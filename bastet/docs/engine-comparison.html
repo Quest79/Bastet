@@ -1,0 +1,576 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Mistral 5 Nano (NemoChonk) — Engine &amp; Speed Breakdown</title>
+<style>
+  :root {
+    --bg: #0d1117;
+    --surface: #161b22;
+    --surface2: #1f2630;
+    --border: #30363d;
+    --text: #e6edf3;
+    --muted: #8b949e;
+    --green: #3fb950;
+    --green-bg: rgba(63, 185, 80, 0.14);
+    --amber: #d29922;
+    --amber-bg: rgba(210, 153, 34, 0.15);
+    --red: #f85149;
+    --red-bg: rgba(248, 81, 73, 0.12);
+    --purple: #a371f7;
+    --purple-bg: rgba(163, 113, 247, 0.16);
+    --blue: #58a6ff;
+    --blue-bg: rgba(88, 166, 255, 0.14);
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 24px;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+    line-height: 1.45;
+  }
+  .wrap { max-width: 1380px; margin: 0 auto; }
+  h1 { margin: 0 0 6px; font-size: 26px; letter-spacing: -0.3px; }
+  h2 { margin: 28px 0 12px; font-size: 18px; border-bottom: 1px solid var(--border); padding-bottom: 6px; }
+  .sub { color: var(--muted); font-size: 14px; margin-bottom: 20px; }
+
+  /* Hardware + Tier visual */
+  .grid-2 { display: grid; grid-template-columns: 1.15fr 1fr; gap: 16px; margin-bottom: 20px; }
+  @media (max-width: 960px) { .grid-2 { grid-template-columns: 1fr; } }
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 16px 18px;
+  }
+  .card h3 { margin: 0 0 10px; font-size: 15px; color: var(--blue); }
+
+  .tier-row {
+    display: grid;
+    grid-template-columns: 130px 1fr 110px;
+    align-items: center;
+    gap: 10px;
+    margin: 10px 0;
+    font-size: 13px;
+  }
+  .bar-bg {
+    height: 22px;
+    background: var(--surface2);
+    border-radius: 6px;
+    overflow: hidden;
+    position: relative;
+    border: 1px solid var(--border);
+  }
+  .bar-fill {
+    height: 100%;
+    display: flex;
+    align-items: center;
+    padding-left: 8px;
+    font-size: 11px;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  .t1 { background: linear-gradient(90deg, #238636, #3fb950); color: #fff; }
+  .t2 { background: linear-gradient(90deg, #9e6a03, #d29922); color: #fff; }
+  .t3 { background: linear-gradient(90deg, #8b2635, #f85149); color: #fff; }
+
+  .lever-list { list-style: none; padding: 0; margin: 0; }
+  .lever-list li {
+    padding: 7px 0;
+    border-bottom: 1px solid rgba(48,54,61,0.5);
+    font-size: 13px;
+  }
+  .lever-list li:last-child { border-bottom: none; }
+  .lever-num {
+    display: inline-block;
+    width: 20px; height: 20px;
+    border-radius: 50%;
+    background: var(--blue-bg);
+    color: var(--blue);
+    text-align: center;
+    font-weight: 700;
+    font-size: 12px;
+    margin-right: 8px;
+  }
+
+  /* Filter toolbar */
+  .toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+    justify-content: space-between;
+    margin: 14px 0 12px;
+  }
+  .btn-group { display: flex; gap: 8px; flex-wrap: wrap; }
+  button.filter {
+    background: var(--surface);
+    color: var(--text);
+    border: 1px solid var(--border);
+    padding: 6px 12px;
+    border-radius: 6px;
+    font-size: 13px;
+    cursor: pointer;
+    transition: 0.15s;
+  }
+  button.filter:hover { border-color: var(--blue); }
+  button.filter.active { background: var(--blue-bg); border-color: var(--blue); color: var(--blue); font-weight: 600; }
+
+  .legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px; color: var(--muted); }
+  .legend span { display: inline-flex; align-items: center; gap: 5px; }
+
+  /* Matrix table */
+  .table-wrap {
+    overflow-x: auto;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--surface);
+  }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td {
+    padding: 9px 10px;
+    border-bottom: 1px solid var(--border);
+    border-right: 1px solid rgba(48,54,61,0.45);
+    text-align: center;
+    vertical-align: middle;
+  }
+  th:last-child, td:last-child { border-right: none; }
+  thead th {
+    position: sticky;
+    top: 0;
+    background: var(--surface2);
+    font-weight: 700;
+    z-index: 2;
+  }
+  thead th.top-pick {
+    background: rgba(88, 166, 255, 0.12);
+    border-bottom: 2px solid var(--blue);
+  }
+  th.feat-col, td.feat-col {
+    text-align: left;
+    min-width: 240px;
+    max-width: 300px;
+    position: sticky;
+    left: 0;
+    background: var(--surface);
+    z-index: 1;
+  }
+  thead th.feat-col { background: var(--surface2); z-index: 3; }
+  tr.cat-row td {
+    background: #121720;
+    color: var(--blue);
+    font-weight: 700;
+    font-size: 12px;
+    text-transform: uppercase;
+    letter-spacing: 0.6px;
+    text-align: left;
+    padding: 7px 12px;
+  }
+  .feat-title { font-weight: 600; color: var(--text); }
+  .feat-why { display: block; font-size: 11px; color: var(--muted); margin-top: 2px; }
+  .eng-sub { display: block; font-size: 11px; font-weight: 400; color: var(--muted); margin-top: 2px; }
+  .pick-tag {
+    display: inline-block;
+    font-size: 10px;
+    padding: 1px 6px;
+    border-radius: 99px;
+    background: var(--blue-bg);
+    color: var(--blue);
+    margin-bottom: 3px;
+  }
+
+  .badge {
+    display: inline-block;
+    padding: 3px 8px;
+    border-radius: 6px;
+    font-size: 12px;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  .b-yes { background: var(--green-bg); color: var(--green); }
+  .b-part { background: var(--amber-bg); color: var(--amber); }
+  .b-no { background: var(--red-bg); color: var(--red); }
+  .b-build { background: var(--purple-bg); color: var(--purple); }
+  .cell-note { display: block; font-size: 11px; color: var(--muted); margin-top: 3px; line-height: 1.25; }
+
+  /* Engine verdict cards */
+  .verdicts {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+    gap: 14px;
+    margin-top: 14px;
+  }
+  .vcard {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 14px 16px;
+    font-size: 13px;
+  }
+  .vcard.highlight { border-color: var(--blue); }
+  .vcard-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 8px;
+  }
+  .vcard-title { font-size: 15px; font-weight: 700; }
+  .vcard p { margin: 5px 0; color: var(--muted); }
+  .vcard strong { color: var(--text); }
+
+  .hidden-col { display: none; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Mistral 5 Nano (NemoChonk 95B-A7B) — Engine Speed Breakdown</h1>
+  <div class="sub">
+    Built for this test rig: <strong>RTX 5070 (12 GB VRAM, Blackwell sm_120)</strong> · <strong>Ryzen 5 7600X (AVX-512)</strong> · <strong>32 GB DDR5-6000</strong> · <strong>SK hynix P41 NVMe (~7 GB/s)</strong> · <strong>Windows + CUDA 13.4</strong>
+  </div>
+
+  <!-- Section 1: The 3-Tier Reality + What Actually Buys Speed -->
+  <div class="grid-2">
+    <div class="card">
+      <h3>The 3-Tier Memory Budget vs. Full MXFP4 Model (~54 GB)</h3>
+      <div class="tier-row">
+        <div><strong>Tier 1: VRAM</strong><br><span style="color:var(--muted);font-size:11px">~672 GB/s (Best)</span></div>
+        <div class="bar-bg"><div class="bar-fill t1" style="width:100%">12 GB: ~9 GB backbone + ~2–3 GB hot experts</div></div>
+        <div style="text-align:right;color:var(--green);font-weight:600">1× baseline</div>
+      </div>
+      <div class="tier-row">
+        <div><strong>Tier 2: DDR5 RAM</strong><br><span style="color:var(--muted);font-size:11px">~75 GB/s (2nd)</span></div>
+        <div class="bar-bg"><div class="bar-fill t2" style="width:76%">~24–28 GB usable for warm experts</div></div>
+        <div style="text-align:right;color:var(--amber);font-weight:600">~9× slower</div>
+      </div>
+      <div class="tier-row">
+        <div><strong>Tier 3: NVMe P41</strong><br><span style="color:var(--muted);font-size:11px">~7 GB/s (Last)</span></div>
+        <div class="bar-bg"><div class="bar-fill t3" style="width:38%">~15–20 GB overflow (if full MXFP4)</div></div>
+        <div style="text-align:right;color:var(--red);font-weight:600">~95× slower</div>
+      </div>
+      <p style="font-size:12px;color:var(--muted);margin:10px 0 0">
+        <strong>The big insight:</strong> 12 GB VRAM + 32 GB RAM = <strong>44 GB</strong>, while full MXFP4 is <strong>~54 GB</strong>. It only overflows by ~10–15 GB.
+        Either <strong>hide NVMe reads</strong> with async prefetching, or <strong>shrink cold experts</strong> (2–3 bit) so Tier 3 drops to <strong>0 GB</strong>.
+      </p>
+    </div>
+
+    <div class="card">
+      <h3>The 4 Levers That Actually Decide Tokens/Sec</h3>
+      <ul class="lever-list">
+        <li><span class="lever-num">1</span><strong>Smart Expert Placement (L1 VRAM → L2 RAM → L3 NVMe):</strong> Keep the hottest experts pinned in VRAM, stream misses over overlapped PCIe from pinned RAM, and never stall on Windows <code>mmap</code> page-faults.</li>
+        <li><span class="lever-num">2</span><strong>MTP Speculative Decoding (Biggest Multiplier):</strong> NemoChonk has a built-in depth-3 drafter. Loading an expert once to verify 3–4 tokens at once multiplies speed <strong>2–3×</strong> when bandwidth-bound.</li>
+        <li><span class="lever-num">3</span><strong>Blackwell <code>sm_120</code> Native FP4 Kernels:</strong> The RTX 5070 computes MXFP4/NVFP4 directly in Tensor Cores—skipping slow software dequantization.</li>
+        <li><span class="lever-num">4</span><strong>Shrinking Cold Experts to Fit 44 GB:</strong> Hot experts stay MXFP4; rarely-used cold experts go 2–3 bit → fits completely in VRAM+RAM with near-MXFP4 quality and zero SSD stalls.</li>
+      </ul>
+    </div>
+  </div>
+
+  <!-- Section 2: Feature Matrix -->
+  <h2>Engine Feature Matrix (Rows = Speed Features, Columns = Engines)</h2>
+
+  <div class="toolbar">
+    <div class="btn-group">
+      <button class="filter active" onclick="setFilter('all', this)">Show All Engines (8)</button>
+      <button class="filter" onclick="setFilter('top', this)">Top 3 Bases for the Test PC</button>
+      <button class="filter" onclick="setFilter('local', this)">Local Consumer Only (Hide Datacenter)</button>
+    </div>
+    <div class="legend">
+      <span><span class="badge b-yes">✔ Yes</span> Built-in</span>
+      <span><span class="badge b-part">◐ Partial</span> Basic / limited</span>
+      <span><span class="badge b-no">✖ No</span> Missing / poor fit</span>
+      <span><span class="badge b-build">🛠 Opportunity</span> Great feature for us to build</span>
+    </div>
+  </div>
+
+  <div class="table-wrap">
+    <table id="matrix">
+      <thead>
+        <tr>
+          <th class="feat-col">Feature / Speed Lever</th>
+          <th class="top-pick col-top col-local" data-col="basalt">
+            <span class="pick-tag">TOP PICK</span><br>Basalt
+            <span class="eng-sub">C++/CUDA · sm_120 · MIT</span>
+          </th>
+          <th class="top-pick col-top col-local" data-col="chonk">
+            <span class="pick-tag">TOP PICK</span><br>chonk.cpp
+            <span class="eng-sub">llama.cpp CUDA ext · MIT</span>
+          </th>
+          <th class="top-pick col-top col-local" data-col="llamacpp">
+            <span class="pick-tag">TOP PICK</span><br>llama.cpp
+            <span class="eng-sub">C/C++/CUDA · MIT</span>
+          </th>
+          <th class="col-local" data-col="ik">
+            ik_llama.cpp
+            <span class="eng-sub">llama.cpp perf fork</span>
+          </th>
+          <th class="col-local" data-col="exl3">
+            ExLlamaV3
+            <span class="eng-sub">Py + C++/CUDA · EXL3</span>
+          </th>
+          <th class="col-local" data-col="kt">
+            KTransformers
+            <span class="eng-sub">Py + C++/CUDA · AVX-512</span>
+          </th>
+          <th class="col-local" data-col="mrs">
+            mistral.rs
+            <span class="eng-sub">Rust + CUDA</span>
+          </th>
+          <th class="col-dc" data-col="vllm">
+            vLLM / SGLang
+            <span class="eng-sub">Datacenter · Linux</span>
+          </th>
+        </tr>
+      </thead>
+      <tbody>
+        <!-- Category 1 -->
+        <tr class="cat-row"><td colspan="9">1. Platform &amp; RTX 5070 Readiness</td></tr>
+
+        <tr>
+          <td class="feat-col"><span class="feat-title">Native Windows + CUDA 13.4</span><span class="feat-why">Runs cleanly on the Windows 11 test PC without WSL2 penalty</span></td>
+          <td class="col-top col-local"><span class="badge b-yes">✔ Yes</span><span class="cell-note">Win 10/11 + CUDA 13.4</span></td>
+          <td class="col-top col-local"><span class="badge b-yes">✔ Yes</span><span class="cell-note">Win + Linux builds</span></td>
+          <td class="col-top col-local"><span class="badge b-yes">✔ Yes</span><span class="cell-note">First-class</span></td>
+          <td class="col-local"><span class="badge b-yes">✔ Yes</span><span class="cell-note">Win + CUDA</span></td>
+          <td class="col-local"><span class="badge b-yes">✔ Yes</span><span class="cell-note">Win + CUDA</span></td>
+          <td class="col-local"><span class="badge b-part">◐ Rough</span><span class="cell-note">Linux-first</span></td>
+          <td class="col-local"><span class="badge b-yes">✔ Yes</span><span class="cell-note">Cargo + CUDA</span></td>
+          <td class="col-dc"><span class="badge b-no">✖ No</span><span class="cell-note">Linux / WSL2 only</span></td>
+        </tr>
+
+        <tr>
+          <td class="feat-col"><span class="feat-title">Runs Mistral 5 Nano Today</span><span class="feat-why">GDP linear attention + Shortcut MoE + clamped-ReLU²</span></td>
+          <td class="col-top col-local"><span class="badge b-yes">✔ Yes</span><span class="cell-note">Basalt MXFP4 packs</span></td>
+          <td class="col-top col-local"><span class="badge b-yes">✔ Yes</span><span class="cell-note">Built specifically for it</span></td>
+          <td class="col-top col-local"><span class="badge b-yes">✔ Yes</span><span class="cell-note">Upstream PR #35028+</span></td>
+          <td class="col-local"><span class="badge b-yes">✔ Yes</span><span class="cell-note">MoE/hybrid updates</span></td>
+          <td class="col-local"><span class="badge b-yes">✔ Yes</span><span class="cell-note">v1.7.5+ EXL3</span></td>
+          <td class="col-local"><span class="badge b-yes">✔ Yes</span><span class="cell-note">kt-kernel MXFP4</span></td>
+          <td class="col-local"><span class="badge b-part">◐ Active</span><span class="cell-note">Early integration</span></td>
+          <td class="col-dc"><span class="badge b-yes">✔ Yes</span><span class="cell-note">Day-0 official</span></td>
+        </tr>
+
+        <tr>
+          <td class="feat-col"><span class="feat-title">Blackwell sm_120 Native FP4</span><span class="feat-why">Uses RTX 5070 hardware FP4 Tensor Cores (no slow dequant)</span></td>
+          <td class="col-top col-local"><span class="badge b-yes">✔ Yes</span><span class="cell-note">Blackwell-exclusive</span></td>
+          <td class="col-top col-local"><span class="badge b-part">◐ Partial</span><span class="cell-note">Inherits GGML CUDA</span></td>
+          <td class="col-top col-local"><span class="badge b-part">◐ Partial</span><span class="cell-note">General CUDA kernels</span></td>
+          <td class="col-local"><span class="badge b-part">◐ Partial</span><span class="cell-note">Focuses on IQ/CPU</span></td>
+          <td class="col-local"><span class="badge b-part">◐ EXL3</span><span class="cell-note">Custom trellis kernels</span></td>
+          <td class="col-local"><span class="badge b-part">◐ Partial</span><span class="cell-note">CPU-heavy MoE</span></td>
+          <td class="col-local"><span class="badge b-no">✖ No</span><span class="cell-note">Standard CUDA</span></td>
+          <td class="col-dc"><span class="badge b-yes">✔ Yes</span><span class="cell-note">Hopper/Blackwell</span></td>
+        </tr>
+
+        <!-- Category 2 -->
+        <tr class="cat-row"><td colspan="9">2. The 3-Tier Expert Pipeline (VRAM → RAM → NVMe)</td></tr>
+
+        <tr>
+          <td class="feat-col"><span class="feat-title">Tier 1: Hot-Expert VRAM Cache</span><span class="feat-why">Keeps the most-used experts dynamically in 12 GB VRAM</span></td>
+          <td class="col-top col-local"><span class="badge b-yes">✔ Yes</span><span class="cell-note">Active VRAM slots</span></td>
+          <td class="col-top col-local"><span class="badge b-yes">✔ Yes</span><span class="cell-note">Core feature (~108 t/s on 3090)</span></td>
+          <td class="col-top col-local"><span class="badge b-yes">✔ Yes</span><span class="cell-note"><code>-cmoe --moe-cache-mib</code></span></td>
+          <td class="col-local"><span class="badge b-part">◐ Static</span><span class="cell-note">Manual layer split</span></td>
+          <td class="col-local"><span class="badge b-no">✖ No</span><span class="cell-note">VRAM-first design</span></td>
+          <td class="col-local"><span class="badge b-part">◐ Static</span><span class="cell-note">GPU attn + CPU experts</span></td>
+          <td class="col-local"><span class="badge b-no">✖ No</span><span class="cell-note">Layer device-map</span></td>
+          <td class="col-dc"><span class="badge b-no">✖ No</span><span class="cell-note">Assumes full VRAM</span></td>
+        </tr>
+
+        <tr>
+          <td class="feat-col"><span class="feat-title">Tier 2: Pinned RAM + Overlapped PCIe</span><span class="feat-why">Streams warm experts from DDR5 while GPU computes</span></td>
+          <td class="col-top col-local"><span class="badge b-yes">✔ Yes</span><span class="cell-note">Page-locked RAM + custom PCIe</span></td>
+          <td class="col-top col-local"><span class="badge b-yes">✔ Yes</span><span class="cell-note">Overlapped PCIe prefetch</span></td>
+          <td class="col-top col-local"><span class="badge b-part">◐ Basic</span><span class="cell-note">Less aggressive overlap</span></td>
+          <td class="col-local"><span class="badge b-part">◐ CPU-run</span><span class="cell-note">Runs on CPU instead</span></td>
+          <td class="col-local"><span class="badge b-no">✖ No</span><span class="cell-note">Not built for RAM MoE</span></td>
+          <td class="col-local"><span class="badge b-yes">✔ CPU-run</span><span class="cell-note">Runs in RAM on CPU</span></td>
+          <td class="col-local"><span class="badge b-no">✖ No</span><span class="cell-note">No async MoE stream</span></td>
+          <td class="col-dc"><span class="badge b-no">✖ No</span><span class="cell-note">Full VRAM only</span></td>
+        </tr>
+
+        <tr>
+          <td class="feat-col"><span class="feat-title">Tier 3: Async NVMe Streaming (Windows)</span><span class="feat-why">Avoids Windows <code>mmap</code> stalls when 54 GB &gt; 44 GB RAM+VRAM</span></td>
+          <td class="col-top col-local"><span class="badge b-build">🛠 Build it</span><span class="cell-note">VRAM+RAM only today</span></td>
+          <td class="col-top col-local"><span class="badge b-part">◐ Linux</span><span class="cell-note"><code>io_uring</code> on Linux; Win needs async</span></td>
+          <td class="col-top col-local"><span class="badge b-no">✖ mmap</span><span class="cell-note">Sync page-faults stall</span></td>
+          <td class="col-local"><span class="badge b-no">✖ mmap</span><span class="cell-note">Sync page-faults</span></td>
+          <td class="col-local"><span class="badge b-no">✖ No</span><span class="cell-note">No disk streaming</span></td>
+          <td class="col-local"><span class="badge b-no">✖ No</span><span class="cell-note">Assumes 64 GB+ RAM</span></td>
+          <td class="col-local"><span class="badge b-no">✖ No</span><span class="cell-note">No async NVMe</span></td>
+          <td class="col-dc"><span class="badge b-no">✖ No</span><span class="cell-note">N/A</span></td>
+        </tr>
+
+        <tr>
+          <td class="feat-col"><span class="feat-title">Fast CPU Cold Experts (Zen 4 AVX-512)</span><span class="feat-why">Run RAM-resident misses on 7600X in parallel with GPU</span></td>
+          <td class="col-top col-local"><span class="badge b-build">🛠 Build it</span><span class="cell-note">GPU-compute focused</span></td>
+          <td class="col-top col-local"><span class="badge b-part">◐ Partial</span><span class="cell-note">Via llama.cpp CPU</span></td>
+          <td class="col-top col-local"><span class="badge b-yes">✔ Yes</span><span class="cell-note">AVX-512 GGML kernels</span></td>
+          <td class="col-local"><span class="badge b-yes">✔ Best</span><span class="cell-note">Elite CPU MoE kernels</span></td>
+          <td class="col-local"><span class="badge b-no">✖ No</span><span class="cell-note">GPU only</span></td>
+          <td class="col-local"><span class="badge b-yes">✔ Best</span><span class="cell-note">Elite <code>kt-kernel</code> AVX-512</span></td>
+          <td class="col-local"><span class="badge b-part">◐ Basic</span><span class="cell-note">CPU fallback</span></td>
+          <td class="col-dc"><span class="badge b-no">✖ No</span><span class="cell-note">GPU only</span></td>
+        </tr>
+
+        <tr>
+          <td class="feat-col"><span class="feat-title">On-Demand Vision Offload</span><span class="feat-why">Keeps ~3.5 GB vision encoder out of VRAM until an image is sent</span></td>
+          <td class="col-top col-local"><span class="badge b-yes">✔ Yes</span><span class="cell-note">~30ms dynamic upload</span></td>
+          <td class="col-top col-local"><span class="badge b-no">✖ No</span><span class="cell-note">Static mmproj load</span></td>
+          <td class="col-top col-local"><span class="badge b-no">✖ No</span><span class="cell-note">Static mmproj load</span></td>
+          <td class="col-local"><span class="badge b-no">✖ No</span><span class="cell-note">Static</span></td>
+          <td class="col-local"><span class="badge b-no">✖ No</span><span class="cell-note">Static</span></td>
+          <td class="col-local"><span class="badge b-no">✖ No</span><span class="cell-note">Static</span></td>
+          <td class="col-local"><span class="badge b-no">✖ No</span><span class="cell-note">Static</span></td>
+          <td class="col-dc"><span class="badge b-no">✖ No</span><span class="cell-note">Always in VRAM</span></td>
+        </tr>
+
+        <!-- Category 3 -->
+        <tr class="cat-row"><td colspan="9">3. Quantization &amp; Throughput Multipliers</td></tr>
+
+        <tr>
+          <td class="feat-col"><span class="feat-title">MTP Speculative Decoding + Rollback</span><span class="feat-why">2–3× speed boost by verifying 3–4 tokens per expert load</span></td>
+          <td class="col-top col-local"><span class="badge b-yes">✔ Yes</span><span class="cell-note">MTP + DFlash 2</span></td>
+          <td class="col-top col-local"><span class="badge b-yes">✔ Yes</span><span class="cell-note">MTP + GDP rollback</span></td>
+          <td class="col-top col-local"><span class="badge b-yes">✔ Yes</span><span class="cell-note"><code>--spec-type draft-mtp</code></span></td>
+          <td class="col-local"><span class="badge b-part">◐ Partial</span><span class="cell-note">Check latest sync</span></td>
+          <td class="col-local"><span class="badge b-part">◐ Partial</span><span class="cell-note">Draft support</span></td>
+          <td class="col-local"><span class="badge b-no">✖ No</span><span class="cell-note">Not primary path</span></td>
+          <td class="col-local"><span class="badge b-no">✖ No</span><span class="cell-note">Limited MTP</span></td>
+          <td class="col-dc"><span class="badge b-yes">✔ Yes</span><span class="cell-note">NEXTN / MTP</span></td>
+        </tr>
+
+        <tr>
+          <td class="feat-col"><span class="feat-title">High-Quality 2–3 bit Quantization</span><span class="feat-why">Shrinks model under 44 GB so NVMe is never touched</span></td>
+          <td class="col-top col-local"><span class="badge b-no">✖ FP4/FP8</span><span class="cell-note">MXFP4 / NVFP4 focus</span></td>
+          <td class="col-top col-local"><span class="badge b-yes">✔ GGUF</span><span class="cell-note">Unsloth UD-Q2/Q3</span></td>
+          <td class="col-top col-local"><span class="badge b-yes">✔ GGUF</span><span class="cell-note">IQ2/IQ3/UD quants</span></td>
+          <td class="col-local"><span class="badge b-yes">✔ Best GGUF</span><span class="cell-note">Custom IQ2/IQ3</span></td>
+          <td class="col-local"><span class="badge b-yes">✔ Best 2-3b</span><span class="cell-note">EXL3 trellis quant</span></td>
+          <td class="col-local"><span class="badge b-part">◐ GGUF</span><span class="cell-note">Supports GGUF/FP4</span></td>
+          <td class="col-local"><span class="badge b-part">◐ ISQ</span><span class="cell-note">In-situ quant</span></td>
+          <td class="col-dc"><span class="badge b-no">✖ No</span><span class="cell-note">FP8 / FP4 only</span></td>
+        </tr>
+
+        <tr>
+          <td class="feat-col"><span class="feat-title">Per-Expert Hot/Cold Mixed Precision</span><span class="feat-why">Hot = MXFP4, Cold = 2-bit → fits in 44 GB w/ near-FP4 quality!</span></td>
+          <td class="col-top col-local"><span class="badge b-build">🛠 Build it</span><span class="cell-note">Nobody does this yet</span></td>
+          <td class="col-top col-local"><span class="badge b-build">🛠 Build it</span><span class="cell-note">Huge win on GGUF</span></td>
+          <td class="col-top col-local"><span class="badge b-build">🛠 Build it</span><span class="cell-note">GGUF supports per-tensor</span></td>
+          <td class="col-local"><span class="badge b-build">🛠 Build it</span><span class="cell-note">Easy in GGUF</span></td>
+          <td class="col-local"><span class="badge b-part">◐ Layer-level</span><span class="cell-note">Mixed bpw layers</span></td>
+          <td class="col-local"><span class="badge b-no">✖ No</span><span class="cell-note">—</span></td>
+          <td class="col-local"><span class="badge b-no">✖ No</span><span class="cell-note">—</span></td>
+          <td class="col-dc"><span class="badge b-no">✖ No</span><span class="cell-note">—</span></td>
+        </tr>
+
+        <!-- Category 4 -->
+        <tr class="cat-row"><td colspan="9">4. Hackability as Our Custom Engine Base</td></tr>
+
+        <tr>
+          <td class="feat-col"><span class="feat-title">Pure Native C++/CUDA (No Python)</span><span class="feat-why">Minimal latency overhead, easy Windows binary</span></td>
+          <td class="col-top col-local"><span class="badge b-yes">✔ Yes</span><span class="cell-note">Lean C++/CUDA</span></td>
+          <td class="col-top col-local"><span class="badge b-yes">✔ Yes</span><span class="cell-note">C++/CUDA (+ py launcher)</span></td>
+          <td class="col-top col-local"><span class="badge b-yes">✔ Yes</span><span class="cell-note">Pure C/C++/CUDA</span></td>
+          <td class="col-local"><span class="badge b-yes">✔ Yes</span><span class="cell-note">Pure C/C++/CUDA</span></td>
+          <td class="col-local"><span class="badge b-no">✖ Python</span><span class="cell-note">Python + C++ ext</span></td>
+          <td class="col-local"><span class="badge b-no">✖ Python</span><span class="cell-note">Heavy Python stack</span></td>
+          <td class="col-local"><span class="badge b-yes">✔ Rust</span><span class="cell-note">Rust + CUDA</span></td>
+          <td class="col-dc"><span class="badge b-no">✖ Python</span><span class="cell-note">Huge Python server</span></td>
+        </tr>
+
+        <tr>
+          <td class="feat-col"><span class="feat-title">Focused Codebase to Fork &amp; Own</span><span class="feat-why">Faster to read, modify, and optimize for one model</span></td>
+          <td class="col-top col-local"><span class="badge b-yes">✔ Small</span><span class="cell-note">Blackwell-only, clean</span></td>
+          <td class="col-top col-local"><span class="badge b-yes">✔ Focused</span><span class="cell-note">Patchset over llama.cpp</span></td>
+          <td class="col-top col-local"><span class="badge b-part">◐ Large</span><span class="cell-note">Supports 100+ models</span></td>
+          <td class="col-local"><span class="badge b-part">◐ Large</span><span class="cell-note">Diverged fork</span></td>
+          <td class="col-local"><span class="badge b-yes">✔ Medium</span><span class="cell-note">Clean but VRAM-only</span></td>
+          <td class="col-local"><span class="badge b-part">◐ Medium</span><span class="cell-note">Complex build</span></td>
+          <td class="col-local"><span class="badge b-part">◐ Medium</span><span class="cell-note">Rust learning curve</span></td>
+          <td class="col-dc"><span class="badge b-no">✖ Massive</span><span class="cell-note">Enterprise monolith</span></td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <!-- Section 3: Plain-English Verdicts -->
+  <h2>Plain-English Verdict: Which Base Should We Fork?</h2>
+  <div class="verdicts">
+    <div class="vcard highlight">
+      <div class="vcard-head">
+        <span class="vcard-title">1. Basalt (<code>jesdga95/basalt</code>)</span>
+        <span class="badge b-yes">Best Raw RTX 5070 Speed</span>
+      </div>
+      <p><strong>Biggest perk:</strong> Built exclusively for your exact GPU (Blackwell <code>sm_120</code>) with native FP4 Tensor Cores, pinned-RAM MoE tiering, on-demand vision offload (~30ms), and MTP/DFlash 2.</p>
+      <p><strong>What's missing for a 32 GB RAM:</strong> No Windows async NVMe Tier 3 and no 2–3 bit cold-expert compression yet.</p>
+      <p><strong>What we'd build on it:</strong> Add an async NVMe L3 prefetcher + hot/cold expert quantization so the 54 GB model never stalls on 32 GB RAM.</p>
+    </div>
+
+    <div class="vcard highlight">
+      <div class="vcard-head">
+        <span class="vcard-title">2. chonk.cpp (<code>V3sr/chonk.cpp</code>)</span>
+        <span class="badge b-yes">Best NemoChonk Cache</span>
+      </div>
+      <p><strong>Biggest perk:</strong> Literally engineered for Mistral 5 Nano—already has hot-expert VRAM caching, overlapped PCIe transfers, and MTP + GDP state rollback on top of <code>llama.cpp</code> / GGUF.</p>
+      <p><strong>What's missing for the test PC:</strong> Disk tier uses Linux <code>io_uring</code> (needs Windows async NVMe), and inherits general GGML CUDA instead of pure Blackwell FP4.</p>
+      <p><strong>What we'd build on it:</strong> Windows DirectStorage/OVERLAPPED Tier 3, hot/cold GGUF mixed-precision experts (zero SSD hits!), and <code>sm_120</code> MXFP4 kernels.</p>
+    </div>
+
+    <div class="vcard highlight">
+      <div class="vcard-head">
+        <span class="vcard-title">3. llama.cpp / ik_llama.cpp</span>
+        <span class="badge b-part">Safest Ecosystem Base</span>
+      </div>
+      <p><strong>Biggest perk:</strong> Massive GGUF ecosystem (Unsloth UD quants, IQ2/IQ3), AVX-512 CPU fallback, and upstream NemoChonk + <code>-cmoe</code> + <code>draft-mtp</code> already working.</p>
+      <p><strong>What's missing:</strong> Stock <code>-cmoe</code> + Windows <code>mmap</code> is much slower than <code>chonk.cpp</code> or <code>Basalt</code> when spilling past RAM.</p>
+      <p><strong>What we'd build on it:</strong> Basically rebuild what <code>chonk.cpp</code> already started—so starting from <code>chonk.cpp</code> or <code>Basalt</code> saves weeks.</p>
+    </div>
+
+    <div class="vcard">
+      <div class="vcard-head">
+        <span class="vcard-title">4. ExLlamaV3 / KTransformers / vLLM</span>
+        <span class="badge b-no">Study, Don't Fork</span>
+      </div>
+      <p><strong>ExLlamaV3:</strong> Best 2.5–3 bpw trellis quantization (worth studying for compressing cold experts), but VRAM-first architecture.</p>
+      <p><strong>KTransformers:</strong> Best Zen 4 AVX-512 CPU MoE kernels (worth borrowing ideas), but Linux-first Python stack.</p>
+      <p><strong>vLLM / SGLang:</strong> Datacenter Linux engines assuming 80–141 GB VRAM—wrong architecture for 12 GB + 32 GB Windows.</p>
+    </div>
+  </div>
+</div>
+
+<script>
+function setFilter(mode, btn) {
+  document.querySelectorAll('button.filter').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+  const cols = document.querySelectorAll('#matrix [data-col], #matrix td:not(.feat-col):not([colspan])');
+  // Map column index to classes from header
+  const headers = Array.from(document.querySelectorAll('#matrix thead th'));
+  const rows = Array.from(document.querySelectorAll('#matrix tbody tr'));
+
+  headers.forEach((th, idx) => {
+    if (idx === 0) return;
+    let show = true;
+    if (mode === 'top') show = th.classList.contains('col-top');
+    else if (mode === 'local') show = th.classList.contains('col-local');
+
+    th.classList.toggle('hidden-col', !show);
+    rows.forEach(tr => {
+      if (tr.classList.contains('cat-row')) return;
+      const td = tr.children[idx];
+      if (td) td.classList.toggle('hidden-col', !show);
+    });
+  });
+
+  // Update category colspan
+  const visibleCount = headers.filter(th => !th.classList.contains('hidden-col')).length;
+  rows.forEach(tr => {
+    if (tr.classList.contains('cat-row')) {
+      tr.children[0].setAttribute('colspan', visibleCount);
+    }
+  });
+}
+</script>
+</body>
+</html>

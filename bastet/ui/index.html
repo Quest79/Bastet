@@ -1,0 +1,810 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Bastet Engine Studio</title>
+<style>
+  :root {
+    --bg: #0d1117; --panel: #161b22; --panel2: #1c222b; --border: #30363d;
+    --text: #e6edf3; --muted: #8b949e; --accent: #58a6ff; --green: #3fb950;
+    --orange: #f0883e; --red: #f85149; --purple: #bc8cff;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg); color: var(--text); height: 100vh; display: flex; flex-direction: column; overflow: hidden;
+  }
+  header {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 10px 16px; background: var(--panel); border-bottom: 1px solid var(--border); gap: 12px;
+  }
+  .brand { font-weight: 700; font-size: 15px; display: flex; align-items: center; gap: 8px; }
+  .pill {
+    font-size: 11px; padding: 3px 9px; border-radius: 99px; font-weight: 600;
+    background: #21262d; color: var(--muted); border: 1px solid var(--border);
+  }
+  .pill.ready { background: rgba(63,185,80,.15); color: var(--green); border-color: rgba(63,185,80,.4); }
+  .pill.starting { background: rgba(240,136,62,.15); color: var(--orange); border-color: rgba(240,136,62,.4); }
+  .pill.error { background: rgba(248,81,73,.15); color: var(--red); border-color: rgba(248,81,73,.4); }
+  .gpu-bar { font-size: 12px; color: var(--muted); display: flex; gap: 14px; align-items: center; }
+  .gpu-bar strong { color: var(--text); }
+
+  main { flex: 1; display: grid; grid-template-columns: 420px 1fr; min-height: 0; }
+  .sidebar {
+    background: var(--panel); border-right: 1px solid var(--border);
+    overflow-y: auto; padding: 14px; display: flex; flex-direction: column; gap: 14px;
+  }
+  .card {
+    background: var(--panel2); border: 1px solid var(--border); border-radius: 8px; padding: 12px;
+  }
+  .card.enhanced { border-color: rgba(188,140,255,.45); }
+  .card h3 {
+    margin: 0 0 10px 0; font-size: 12px; text-transform: uppercase; letter-spacing: .06em;
+    color: var(--muted); display: flex; align-items: center; justify-content: space-between;
+  }
+  .card.enhanced h3 { color: var(--purple); }
+  .badge { font-size: 10px; padding: 2px 6px; border-radius: 4px; background: rgba(188,140,255,.15); color: var(--purple); }
+
+  .row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+  .row:last-child { margin-bottom: 0; }
+  .row label { font-size: 12.5px; color: var(--text); display: flex; align-items: center; gap: 6px; }
+  select, input[type=number], input[type=text] {
+    background: var(--bg); color: var(--text); border: 1px solid var(--border);
+    border-radius: 6px; padding: 5px 8px; font-size: 12.5px;
+  }
+  select.full { width: 100%; margin-bottom: 8px; }
+  input[type=number] { width: 92px; }
+  input[type=checkbox] { accent-color: var(--accent); width: 15px; height: 15px; cursor: pointer; }
+
+  .btn-row { display: flex; gap: 8px; }
+  button {
+    background: #238636; color: #fff; border: none; border-radius: 6px;
+    padding: 7px 12px; font-size: 12.5px; font-weight: 600; cursor: pointer;
+  }
+  button:hover { filter: brightness(1.1); }
+  button.secondary { background: #21262d; color: var(--text); border: 1px solid var(--border); }
+  button.danger { background: #da3633; }
+  button.purple { background: #8957e5; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+
+  /* Floating Tooltip (never clipped by sidebar overflow or chat pane) */
+  .tip {
+    position: relative; display: inline-flex; align-items: center; justify-content: center;
+    width: 15px; height: 15px; border-radius: 50%; background: #30363d; color: var(--text);
+    font-size: 10px; font-weight: 700; cursor: help; flex-shrink: 0;
+  }
+  .tip:hover { background: var(--purple); color: #0d1117; }
+  #floatingTip {
+    position: fixed; z-index: 9999; display: none; max-width: 300px;
+    padding: 8px 10px; border-radius: 6px; background: #010409;
+    border: 1px solid var(--purple); color: var(--text); font-size: 11.5px; font-weight: 400;
+    line-height: 1.45; box-shadow: 0 10px 28px rgba(0,0,0,.75); pointer-events: none;
+  }
+
+  /* Right Prompt Pane */
+  .workspace { display: flex; flex-direction: column; min-height: 0; background: var(--bg); }
+  .telemetry {
+    display: flex; gap: 16px; flex-wrap: wrap; padding: 8px 16px;
+    background: var(--panel); border-bottom: 1px solid var(--border); font-size: 12px; color: var(--muted);
+  }
+  .telemetry span strong { color: var(--text); }
+  .messages { flex: 1; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 12px; }
+  .msg { max-width: 860px; padding: 10px 14px; border-radius: 8px; font-size: 13.5px; line-height: 1.5; white-space: pre-wrap; }
+  .msg.user { align-self: flex-end; background: #1f6feb33; border: 1px solid #388bfd55; }
+  .msg.assistant { align-self: flex-start; background: var(--panel); border: 1px solid var(--border); }
+  .msg .meta { font-size: 11px; color: var(--muted); margin-top: 6px; }
+  .msg details.think {
+    margin-bottom: 8px; padding: 6px 10px; border-radius: 6px;
+    background: #0d1117; border: 1px solid var(--border); font-size: 12px; color: var(--muted);
+  }
+  .msg details.think summary { cursor: pointer; user-select: none; color: var(--purple); font-weight: 600; }
+  .msg details.think .think-body { margin-top: 6px; white-space: pre-wrap; line-height: 1.45; }
+  .msg .cont-bar {
+    margin-top: 10px; padding: 8px 10px; border-radius: 6px;
+    background: rgba(240,136,62,.12); border: 1px solid rgba(240,136,62,.45);
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; color: var(--orange);
+  }
+  .msg .cont-bar button { padding: 4px 10px; font-size: 12px; }
+
+  .composer {
+    padding: 12px 16px; background: var(--panel); border-top: 1px solid var(--border);
+    display: flex; flex-direction: column; gap: 8px;
+  }
+  .composer-top { display: flex; gap: 8px; align-items: center; font-size: 12px; color: var(--muted); }
+  .composer-row { display: flex; gap: 8px; }
+  textarea {
+    flex: 1; background: var(--bg); color: var(--text); border: 1px solid var(--border);
+    border-radius: 8px; padding: 9px 12px; font-family: inherit; font-size: 13.5px; resize: none; height: 64px;
+  }
+  details.logbox {
+    background: #010409; border-top: 1px solid var(--border); padding: 6px 14px; font-size: 11.5px;
+  }
+  details.logbox summary { cursor: pointer; color: var(--muted); user-select: none; }
+  pre.logs {
+    margin: 6px 0 0 0; max-height: 160px; overflow-y: auto; color: #8b949e;
+    font-family: Consolas, monospace; font-size: 11px; line-height: 1.35;
+  }
+  .soon { opacity: .6; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span>⚡ Bastet Engine Studio</span>
+    <span id="versionBadge" class="pill" title="Live Studio + engine commit">loading...</span>
+    <span id="statePill" class="pill">stopped</span>
+  </div>
+  <div class="gpu-bar">
+    <span>RTX 5070 VRAM: <strong id="vramStat">--</strong></span>
+    <span>RAM: <strong id="ramStat">--</strong></span>
+    <span>Tier: <strong id="tierStat">--</strong></span>
+  </div>
+</header>
+
+<main>
+  <aside class="sidebar">
+    <!-- Model Loader -->
+    <div class="card">
+      <h3>Model Pack</h3>
+      <select id="modelSelect" class="full"></select>
+      <div class="btn-row">
+        <button id="btnLoad" style="flex:1" onclick="loadModel()">Load Model</button>
+        <button id="btnUnload" class="danger" onclick="unloadModel()">Unload</button>
+      </div>
+    </div>
+
+    <!-- Stock Basalt Settings -->
+    <div class="card">
+      <h3>Stock Basalt Settings</h3>
+      <div class="row">
+        <label>
+          Context (--max-context)
+          <span class="tip" data-tip="Max tokens of conversation memory reserved in VRAM. With nvfp4 + --spec 2: 128K ≈ 826 MiB, 64K ≈ 500 MiB, 8K ≈ 250 MiB. Lowering context leaves more VRAM for GPU experts. Takes effect on Load.">?</span>
+        </label>
+        <select id="max_context">
+          <option value="4096">4,096</option>
+          <option value="8192" selected>8,192</option>
+          <option value="16384">16,384</option>
+          <option value="32768">32,768</option>
+          <option value="65536">65,536</option>
+          <option value="131072">131,072</option>
+        </select>
+      </div>
+      <div class="row">
+        <label>
+          MTP Speculative (--spec)
+          <span class="tip" data-tip="0 = off (skips the 29th drafting layer — saves ~0.5 GiB VRAM and ~0.5 GiB RAM). 2 = depth-1 drafter (best balance on 12 GB). 3–4 = deeper drafts (bigger batches; can be slower on 12 GB). Takes effect on Load.">?</span>
+        </label>
+        <select id="spec">
+          <option value="0">0 (Off)</option>
+          <option value="2" selected>2 (Depth-1 MTP — Fastest on 12 GB)</option>
+          <option value="3">3 (Depth-2 MTP)</option>
+          <option value="4">4 (Depth-3 MTP)</option>
+        </select>
+      </div>
+      <div class="row">
+        <label>
+          KV Cache Format (--kv)
+          <span class="tip" data-tip="How context memory is stored. nvfp4 (4-bit: 288 B/pos + 132 B FP8 indexer) saves ~240 MiB at 128K vs fp8/int8 (528 B/pos). Same accuracy tradeoff for long context. Takes effect on Load.">?</span>
+        </label>
+        <select id="kv">
+          <option value="fp8">FP8 (528 B/pos)</option>
+          <option value="nvfp4" selected>NVFP4 4-bit (288 B/pos)</option>
+          <option value="int8">INT8 (528 B/pos)</option>
+        </select>
+      </div>
+      <div class="row">
+        <label>
+          VRAM Reserve MiB
+          <span class="tip" data-tip="Direct control — no hidden 1024 MiB clamp anymore (basalt 948e7b9). Engine leaves this + 256 MiB runtime buffer free above the context budget. Lower = more GPU experts (up to your pack's MXFP4 count, e.g. 62–63 on Cal-473). If Windows fails mapping KV deep near 128K, raise to 512–640. Takes effect on Load.">?</span>
+        </label>
+        <input id="vram_reserve_mib" type="number" value="400" min="0" max="4096" step="64" />
+      </div>
+      <div class="row">
+        <label>
+          RAM Reserve MiB
+          <span class="tip" data-tip="RAM kept free for Windows and other apps. Lower (e.g. 256) fits more experts in RAM and cuts SSD spills; raise (512–1024) if Windows lags or starts paging. Takes effect on Load.">?</span>
+        </label>
+        <input id="ram_reserve_mib" type="number" value="512" min="0" max="8192" step="128" />
+      </div>
+      <div class="row">
+        <label>
+          File-Cache Floor MiB
+          <span class="tip" data-tip="Sets BASALT_FILE_CACHE_MIN_MIB — RAM held empty for the Windows file cache only when experts spill to SSD. Stock default is 4096 (wastes ~3.5 GiB on 32 GB!). 256 pulls ~1,900 more experts into RAM. Use 0 to give almost all free RAM to experts; 4096 restores stock. Takes effect on Load.">?</span>
+        </label>
+        <input id="file_cache_min_mib" type="number" value="256" min="0" max="16384" step="128" />
+      </div>
+      <div class="row">
+        <label>
+          Expert Cache Slots
+          <span class="tip" data-tip="Leave 'auto' to fill all available VRAM up to your pack's MXFP4 experts. Entering a total slot count caps it manually (e.g. 1736 ≈ 62/layer × 28 layers). Takes effect on Load.">?</span>
+        </label>
+        <input id="expert_cache" type="text" value="auto" style="width:92px" />
+      </div>
+      <div class="row">
+        <label>
+          CPU Pool Workers (0=auto)
+          <span class="tip" data-tip="Worker threads for RAM experts. 6 is fastest on Ryzen 5 7600X (physical cores); 11 is slower. 0 = auto. Takes effect on Load.">?</span>
+        </label>
+        <input id="pool_workers" type="number" value="6" min="0" max="12" />
+      </div>
+      <div class="row">
+        <label>
+          Vision Encoder (--vision)
+          <span class="tip" data-tip="Off by default (images=off). Turn on only when sending images — uses extra VRAM and leaves fewer GPU experts. Takes effect on Load.">?</span>
+        </label>
+        <input id="vision" type="checkbox" />
+      </div>
+    </div>
+
+    <!-- Bastet Engine Enhancements -->
+    <div class="card enhanced">
+      <h3>Bastet Engine Enhancements <span class="badge">CUSTOM</span></h3>
+
+      <div class="row">
+        <label>
+          v8 Mixed-Precision Guard
+          <span class="tip" data-tip="Read-only status badge. Automatic for Cal-*, Hot*, Cold*, Q2*, and REAP packs: keeps only MXFP4 experts on GPU and compact Q2_K/Q3_K experts in RAM so 2-bit weights never enter VRAM.">?</span>
+        </label>
+        <span id="v8Badge" class="pill">auto</span>
+      </div>
+
+      <div class="row">
+        <label>
+          Dense GPU Quant
+          <span class="tip" data-tip="Quantizes non-expert GPU weights on load (output head stays MXFP8). iq4_nl (4.5 bpw, recommended) saves ~1.4 GiB VRAM vs mxfp8 for more GPU experts. iq4_xs (4.25 bpw) is slightly smaller. Takes effect on Load.">?</span>
+        </label>
+        <select id="dense_quant">
+          <option value="mxfp8">MXFP8 (Stock 8.25 bpw)</option>
+          <option value="iq4_nl" selected>IQ4_NL (4.5 bpw, Fastest on 12 GB)</option>
+          <option value="iq4_xs">IQ4_XS (4.25 bpw, Max VRAM Homes)</option>
+        </select>
+      </div>
+
+      <div class="row">
+        <label>
+          Exact 2-Stage Output Head
+          <span class="tip" data-tip="On = 240 MiB 2-bit screen + exact MXFP8 rescore of up to 64 candidate tokens (faster 1–2 row decode; auto-skips if free VRAM is below VRAM Reserve + 256 MiB). Off = BASALT_M5_VHEAD=0. Takes effect on Load.">?</span>
+        </label>
+        <input id="vhead" type="checkbox" checked />
+      </div>
+
+      <div class="row">
+        <label>
+          Above Normal Priority
+          <span class="tip" data-tip="On = raises basalt.exe to Windows Above Normal CPU priority so background apps steal less time from the 6 worker threads. Off = BASALT_NO_ABOVE_NORMAL=1. Takes effect on Load.">?</span>
+        </label>
+        <input id="above_normal" type="checkbox" checked />
+      </div>
+
+      <div class="row">
+        <label>
+          Route Tail-Skip
+          <span class="tip" data-tip="Lossy speed tweak. Drops off-VRAM experts when ranked R or lower out of top-10 (0 = off / exact). Rank 8–9 trims a bit of RAM work for slightly more tok/s with a small accuracy tradeoff. Takes effect on Load.">?</span>
+        </label>
+        <select id="route_tail_skip">
+          <option value="0" selected>Off (Exact)</option>
+          <option value="9">Rank 9 (Drop bottom 1)</option>
+          <option value="8">Rank 8 (Drop bottom 2)</option>
+          <option value="7">Rank 7 (Drop bottom 3)</option>
+        </select>
+      </div>
+
+      <div class="row">
+        <label>
+          Route Prior Bias
+          <span class="tip" data-tip="Lossy speed tweak. Adds bias to router logits for VRAM-resident experts so the GPU handles more calls (0 = off / exact). 0.10–0.25 speeds up decode but changes routing and lowers accuracy. Takes effect on Load.">?</span>
+        </label>
+        <input id="route_prior" type="number" value="0" min="0" max="1" step="0.05" />
+      </div>
+
+      <hr style="border:0;border-top:1px solid var(--border);margin:10px 0;" />
+
+      <div class="row">
+        <label>
+          Splice Hot MXFP4 / layer
+          <span class="tip" data-tip="Pack-builder only (does NOT change the currently loaded model). Used by 'Build Spliced v8 Pack' to keep the top N experts/layer at MXFP4 from the stock 55 GB model (uncalibrated simple splice).">?</span>
+        </label>
+        <input id="splice_hot" type="number" value="64" min="16" max="256" step="8" />
+      </div>
+      <div class="row">
+        <label>
+          Cold Expert Quant
+          <span class="tip" data-tip="Pack-builder only (does NOT change the loaded model). Sets the cold expert format when clicking 'Build Spliced v8 Pack'.">?</span>
+        </label>
+        <select id="splice_cold">
+          <option value="q2_k" selected>Q2_K (2.63 bpw, 1.97 MiB)</option>
+          <option value="q3_k">Q3_K (3.44 bpw, 2.58 MiB)</option>
+        </select>
+      </div>
+      <div class="btn-row" style="margin-top:6px;">
+        <button id="btnSplice" class="purple" style="flex:1" onclick="runSplice()">Build Spliced v8 Pack</button>
+      </div>
+      <div id="spliceStatus" style="font-size:11px;color:var(--muted);margin-top:6px;"></div>
+    </div>
+  </aside>
+
+  <section class="workspace">
+    <div class="telemetry">
+      <span>Decode: <strong id="tpsStat">--</strong></span>
+      <span>VRAM Hit: <strong id="vramHitStat">--</strong></span>
+      <span>CPU Hit: <strong id="cpuHitStat">--</strong></span>
+      <span>SSD/File Hit: <strong id="fileHitStat">--</strong></span>
+    </div>
+
+    <div id="messages" class="messages">
+      <div class="msg assistant">Load a Mistral 5 Nano pack on the left, then send a prompt here to test speed and output quality.</div>
+    </div>
+
+    <div class="composer">
+      <div class="composer-top">
+        <span>Temp: <input id="temp" type="number" value="0" min="0" max="2" step="0.1" style="width:62px" /></span>
+        <span>
+          Thinking:
+          <select id="thinking">
+            <option value="default" selected>Default</option>
+            <option value="off">Off</option>
+            <option value="low">Low</option>
+            <option value="medium">Medium</option>
+            <option value="high">High</option>
+            <option value="max">Max</option>
+          </select>
+        </span>
+        <span>
+          Max tokens:
+          <input id="max_tokens" type="number" value="32768" min="0" max="131072" step="1024" style="width:82px" />
+          <span class="tip" data-tip="Thinking + answer combined per reply (0 = no cap, run up to context limit). If it hits the cap, nothing is thrown away — click Continue or Answer Now to keep going from the exact thinking/reply already written.">?</span>
+        </span>
+        <button class="secondary" style="margin-left:auto;padding:4px 10px" onclick="clearChat()">Clear</button>
+      </div>
+      <div class="composer-row">
+        <textarea id="promptInput" placeholder="Send a prompt... (Enter to send, Shift+Enter for newline)"></textarea>
+        <button id="btnSend" onclick="sendPrompt()" style="width:90px">Send</button>
+        <button id="btnStop" class="danger" onclick="stopStream()" style="width:74px;display:none">Stop</button>
+      </div>
+    </div>
+
+    <details class="logbox">
+      <summary>Engine Logs</summary>
+      <pre id="logs" class="logs"></pre>
+    </details>
+  </section>
+</main>
+
+<script>
+let history = [];
+let modelsCache = [];
+let streaming = false;
+let activeAbort = null;
+let settingsRestored = false;
+let saveTimer = null;
+let savedModelPath = null;
+const SETTINGS_KEY = 'bastet_studio_settings_v1';
+const SETTING_IDS = [
+  'modelSelect', 'max_context', 'spec', 'kv', 'vram_reserve_mib',
+  'ram_reserve_mib', 'file_cache_min_mib', 'expert_cache', 'pool_workers',
+  'vision', 'dense_quant', 'vhead', 'above_normal', 'route_tail_skip',
+  'route_prior', 'splice_hot', 'splice_cold', 'temp', 'thinking', 'max_tokens',
+];
+
+function collectSettings() {
+  const out = {};
+  for (const id of SETTING_IDS) {
+    const el = document.getElementById(id);
+    if (!el) continue;
+    if (el.type === 'checkbox') out[id] = el.checked;
+    else if (el.type === 'number') out[id] = el.value === '' ? '' : +el.value;
+    else out[id] = el.value;
+  }
+  out.model = out.modelSelect || savedModelPath || '';
+  return out;
+}
+
+function applySettings(cfg) {
+  if (!cfg || typeof cfg !== 'object') return;
+  const alias = { model: 'modelSelect' };
+  for (const [k, raw] of Object.entries(cfg)) {
+    const id = alias[k] || k;
+    if (!SETTING_IDS.includes(id) || raw === undefined || raw === null) continue;
+    if (id === 'modelSelect') {
+      savedModelPath = String(raw);
+      const sel = document.getElementById('modelSelect');
+      if (modelsCache.includes(savedModelPath)) sel.value = savedModelPath;
+      continue;
+    }
+    const el = document.getElementById(id);
+    if (!el) continue;
+    if (el.type === 'checkbox') el.checked = !!raw;
+    else el.value = String(raw);
+  }
+}
+
+function saveSettingsSoon() {
+  const snap = collectSettings();
+  try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(snap)); } catch {}
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => {
+    fetch('/api/settings', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(snap),
+    }).catch(() => {});
+  }, 150);
+}
+
+try {
+  const local = JSON.parse(localStorage.getItem(SETTINGS_KEY) || 'null');
+  if (local) applySettings(local);
+} catch {}
+for (const id of SETTING_IDS) {
+  const el = document.getElementById(id);
+  if (!el) continue;
+  el.addEventListener('change', saveSettingsSoon);
+  if (el.tagName === 'INPUT' && (el.type === 'number' || el.type === 'text')) {
+    el.addEventListener('input', saveSettingsSoon);
+  }
+}
+
+async function pollStatus() {
+  try {
+    const r = await fetch('/api/status');
+    const s = await r.json();
+
+    const pill = document.getElementById('statePill');
+    pill.textContent = s.state + (s.error ? ': ' + s.error : '');
+    pill.className = 'pill ' + (s.state === 'ready' ? 'ready' : s.state === 'starting' ? 'starting' : s.state === 'error' ? 'error' : '');
+
+    if (s.version) {
+      document.getElementById('versionBadge').textContent = s.version;
+      document.title = `Bastet Engine Studio (${s.version})`;
+    }
+
+    if (s.gpu && s.gpu.vram_total_mib) {
+      document.getElementById('vramStat').textContent =
+        `${(s.gpu.vram_used_mib/1024).toFixed(2)} / ${(s.gpu.vram_total_mib/1024).toFixed(2)} GiB`;
+    }
+    if (s.gpu && s.gpu.ram_total_gib) {
+      document.getElementById('ramStat').textContent =
+        `${s.gpu.ram_used_gib.toFixed(1)} / ${s.gpu.ram_total_gib.toFixed(1)} GiB (${s.gpu.ram_free_gib.toFixed(1)} free)`;
+    }
+    const m = s.metrics || {};
+    if (m.vram_experts !== null) {
+      document.getElementById('tierStat').textContent =
+        `VRAM ${m.vram_experts} · RAM ${m.ram_experts} · SSD ${m.file_experts}`;
+    } else if (m.tier_summary) {
+      document.getElementById('tierStat').textContent = m.tier_summary;
+    }
+    document.getElementById('vramHitStat').textContent = m.vram_hit_pct !== null ? m.vram_hit_pct.toFixed(1) + '%' : '--';
+    document.getElementById('cpuHitStat').textContent = m.cpu_hit_pct !== null ? m.cpu_hit_pct.toFixed(1) + '%' : '--';
+    document.getElementById('fileHitStat').textContent = m.file_hit_pct !== null ? m.file_hit_pct.toFixed(1) + '%' : '--';
+
+    const v8b = document.getElementById('v8Badge');
+    v8b.textContent = m.v8_mixed ? 'ACTIVE (v8)' : 'v6 uniform';
+    v8b.className = 'pill ' + (m.v8_mixed ? 'ready' : '');
+
+    // Populate model selector if changed
+    const sel = document.getElementById('modelSelect');
+    const sig = JSON.stringify(s.models.map(x => x.path));
+    if (sig !== JSON.stringify(modelsCache)) {
+      const prev = sel.value;
+      modelsCache = s.models.map(x => x.path);
+      sel.innerHTML = '';
+      for (const mod of s.models) {
+        const opt = document.createElement('option');
+        opt.value = mod.path;
+        opt.textContent = `${mod.name} (${mod.size_gib} GiB)${mod.v8_mixed ? ' [v8]' : ''}`;
+        sel.appendChild(opt);
+      }
+      if (prev && modelsCache.includes(prev)) sel.value = prev;
+      else if (savedModelPath && modelsCache.includes(savedModelPath)) sel.value = savedModelPath;
+      else {
+        const cal473 = modelsCache.find(p => p.includes('Cal-473'));
+        if (cal473) sel.value = cal473;
+      }
+    }
+    if (!settingsRestored) {
+      settingsRestored = true;
+      if (s.saved_settings && Object.keys(s.saved_settings).length > 0) {
+        applySettings(s.saved_settings);
+        try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(collectSettings())); } catch {}
+      } else if (s.config && Object.keys(s.config).length > 0) {
+        applySettings(s.config);
+      }
+    }
+
+    const logEl = document.getElementById('logs');
+    logEl.textContent = (s.logs || []).join('\n');
+    logEl.scrollTop = logEl.scrollHeight;
+
+    const spEl = document.getElementById('spliceStatus');
+    if (s.splice_state === 'running') {
+      const last = (s.splice_logs || []).slice(-1)[0] || 'Splicing...';
+      spEl.textContent = '⏳ ' + last;
+      document.getElementById('btnSplice').disabled = true;
+    } else {
+      document.getElementById('btnSplice').disabled = false;
+      spEl.textContent = s.splice_state === 'done' ? '✅ Splice complete!' : s.splice_state === 'error' ? '❌ Splice failed' : '';
+    }
+  } catch (e) {}
+}
+
+async function loadModel() {
+  const cfg = {
+    model: document.getElementById('modelSelect').value,
+    max_context: +document.getElementById('max_context').value,
+    spec: +document.getElementById('spec').value,
+    kv: document.getElementById('kv').value,
+    vram_reserve_mib: +document.getElementById('vram_reserve_mib').value,
+    ram_reserve_mib: +document.getElementById('ram_reserve_mib').value,
+    file_cache_min_mib: +document.getElementById('file_cache_min_mib').value,
+    expert_cache: document.getElementById('expert_cache').value,
+    pool_workers: +document.getElementById('pool_workers').value,
+    vision: document.getElementById('vision').checked,
+    dense_quant: document.getElementById('dense_quant').value,
+    route_tail_skip: +document.getElementById('route_tail_skip').value,
+    route_prior: +document.getElementById('route_prior').value,
+    vhead: document.getElementById('vhead').checked,
+    above_normal: document.getElementById('above_normal').checked,
+  };
+  saveSettingsSoon();
+  await fetch('/api/load', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(cfg) });
+  pollStatus();
+}
+
+async function unloadModel() {
+  await fetch('/api/unload', { method: 'POST' });
+  pollStatus();
+}
+
+async function runSplice() {
+  const sel = document.getElementById('modelSelect');
+  const src = Array.from(sel.options).find(o => o.textContent.includes('MXFP4'))?.value || sel.value;
+  await fetch('/api/splice', {
+    method: 'POST',
+    headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({
+      in_model: src,
+      hot: +document.getElementById('splice_hot').value,
+      cold_type: document.getElementById('splice_cold').value,
+    })
+  });
+  pollStatus();
+}
+
+function appendMsg(role, text) {
+  const div = document.createElement('div');
+  div.className = 'msg ' + role;
+  div.textContent = text;
+  const box = document.getElementById('messages');
+  box.appendChild(div);
+  box.scrollTop = box.scrollHeight;
+  return div;
+}
+
+function clearChat() {
+  if (activeAbort) activeAbort.abort();
+  history = [];
+  document.getElementById('messages').innerHTML = '';
+}
+
+function stopStream() {
+  if (activeAbort) activeAbort.abort();
+}
+
+function continueReply(mode) {
+  if (streaming) return;
+  if (mode === 'answer') {
+    runChatTurn(
+      'Stop thinking now and write the final answer directly based on the reasoning you already did above.',
+      { preserveReasoning: true, forceNoThink: true, label: '[Answer from existing thinking]' }
+    );
+  } else {
+    runChatTurn(
+      'Continue right where you left off without repeating anything you already wrote. Finish your reasoning if needed and give the complete final answer.',
+      { preserveReasoning: true, label: '[Continue]' }
+    );
+  }
+}
+
+async function sendPrompt() {
+  const inp = document.getElementById('promptInput');
+  const text = inp.value.trim();
+  if (!text) return;
+  inp.value = '';
+  await runChatTurn(text, {});
+}
+
+async function runChatTurn(text, opts) {
+  if (streaming) return;
+  appendMsg('user', opts.label || text);
+  history.push({ role: 'user', content: text });
+  const outDiv = appendMsg('assistant', '...');
+  streaming = true;
+  activeAbort = new AbortController();
+  document.getElementById('btnSend').disabled = true;
+  document.getElementById('btnStop').style.display = 'inline-block';
+
+  const t0 = performance.now();
+  let tFirst = 0, tokens = 0, thinkTokens = 0, full = '', thinking = '';
+  let finishReason = null, aborted = false;
+  let thinkDetails = null, thinkSummary = null, thinkBody = null;
+  const answerSpan = document.createElement('div');
+  const maxTok = +document.getElementById('max_tokens').value;
+  const thinkSel = document.getElementById('thinking').value;
+  const reqBody = {
+    messages: history,
+    temperature: +document.getElementById('temp').value,
+  };
+  if (maxTok > 0) reqBody.max_tokens = maxTok;
+  if (opts.forceNoThink || thinkSel === 'off') {
+    reqBody.enable_thinking = false;
+  } else if (thinkSel !== 'default') {
+    reqBody.reasoning_effort = thinkSel;
+  }
+  if (opts.preserveReasoning) {
+    reqBody.chat_template_kwargs = { preserve_reasoning: true };
+  }
+
+  try {
+    const resp = await fetch('/api/chat', {
+      method: 'POST',
+      headers: {'Content-Type':'application/json'},
+      body: JSON.stringify(reqBody),
+      signal: activeAbort.signal,
+    });
+    const reader = resp.body.getReader();
+    const dec = new TextDecoder();
+    let buf = '';
+    outDiv.textContent = '';
+    outDiv.appendChild(answerSpan);
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      const lines = buf.split('\n');
+      buf = lines.pop();
+      for (const line of lines) {
+        if (!line.startsWith('data:')) continue;
+        const d = line.slice(5).trim();
+        if (d === '[DONE]') continue;
+        try {
+          const j = JSON.parse(d);
+          const ch = j.choices?.[0] || {};
+          if (ch.finish_reason) finishReason = ch.finish_reason;
+          const dObj = ch.delta || {};
+          const rDelta = dObj.reasoning_content || dObj.reasoning || '';
+          const cDelta = dObj.content || '';
+          if (rDelta) {
+            if (!tFirst) tFirst = performance.now();
+            thinkTokens++;
+            thinking += rDelta;
+            if (!thinkDetails) {
+              thinkDetails = document.createElement('details');
+              thinkDetails.className = 'think';
+              thinkSummary = document.createElement('summary');
+              thinkBody = document.createElement('div');
+              thinkBody.className = 'think-body';
+              thinkDetails.appendChild(thinkSummary);
+              thinkDetails.appendChild(thinkBody);
+              outDiv.insertBefore(thinkDetails, answerSpan);
+            }
+            thinkSummary.textContent = `Thinking (${thinkTokens} chunks)`;
+            thinkBody.textContent = thinking;
+          }
+          if (cDelta) {
+            if (!tFirst) tFirst = performance.now();
+            tokens++;
+            full += cDelta;
+            answerSpan.textContent = full;
+          }
+          if (rDelta || cDelta) {
+            const box = document.getElementById('messages');
+            box.scrollTop = box.scrollHeight;
+          }
+        } catch {}
+      }
+    }
+  } catch (e) {
+    if (e.name === 'AbortError') {
+      aborted = true;
+    } else {
+      outDiv.textContent = 'Error: ' + e;
+      streaming = false;
+      activeAbort = null;
+      document.getElementById('btnSend').disabled = false;
+      document.getElementById('btnStop').style.display = 'none';
+      pollStatus();
+      return;
+    }
+  } finally {
+    streaming = false;
+    activeAbort = null;
+    document.getElementById('btnSend').disabled = false;
+    document.getElementById('btnStop').style.display = 'none';
+  }
+
+  const totalTok = tokens + thinkTokens;
+  const dt = Math.max(1, performance.now() - (tFirst || t0)) / 1000;
+  const tps = (totalTok / dt).toFixed(1);
+  document.getElementById('tpsStat').textContent = `${tps} tok/s (${totalTok} tok)`;
+  const meta = document.createElement('div');
+  meta.className = 'meta';
+  const tokLabel = thinkTokens > 0
+    ? `${totalTok} chunks (${thinkTokens} think + ${tokens} answer)`
+    : `${tokens} chunks`;
+  meta.textContent = `${tokLabel} · ${tps} tok/s · TTFT ${((tFirst ? tFirst - t0 : 0)).toFixed(0)} ms${finishReason ? ' · end=' + finishReason : ''}`;
+  outDiv.appendChild(meta);
+
+  const hitLimit = finishReason === 'length';
+  const partial = hitLimit || aborted;
+  const msgEntry = { role: 'assistant', content: full };
+  if (partial && thinking) msgEntry.reasoning_content = thinking;
+  history.push(msgEntry);
+
+  if (partial) {
+    const bar = document.createElement('div');
+    bar.className = 'cont-bar';
+    const note = document.createElement('span');
+    note.textContent = aborted
+      ? `Stopped early — kept all ${totalTok} chunks.`
+      : `Paused at max_tokens (${maxTok}) — kept all ${totalTok} chunks.`;
+    bar.appendChild(note);
+    const btnCont = document.createElement('button');
+    btnCont.textContent = 'Continue';
+    btnCont.onclick = () => { bar.remove(); continueReply('continue'); };
+    bar.appendChild(btnCont);
+    if (thinkTokens > 0 && tokens === 0) {
+      const btnAns = document.createElement('button');
+      btnAns.className = 'purple';
+      btnAns.textContent = 'Answer Now';
+      btnAns.onclick = () => { bar.remove(); continueReply('answer'); };
+      bar.appendChild(btnAns);
+    }
+    outDiv.appendChild(bar);
+    const box = document.getElementById('messages');
+    box.scrollTop = box.scrollHeight;
+  }
+  pollStatus();
+}
+
+document.getElementById('promptInput').addEventListener('keydown', e => {
+  if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendPrompt(); }
+});
+
+// Floating tooltip rendered at body level so sidebar overflow never clips it behind the chat pane.
+const floatingTip = document.createElement('div');
+floatingTip.id = 'floatingTip';
+document.body.appendChild(floatingTip);
+
+function showTip(el) {
+  const txt = el.getAttribute('data-tip');
+  if (!txt) return;
+  floatingTip.textContent = txt;
+  floatingTip.style.display = 'block';
+  const r = el.getBoundingClientRect();
+  const tw = floatingTip.offsetWidth;
+  const th = floatingTip.offsetHeight;
+  let left = r.right + 10;
+  let top = r.top - 6;
+  if (left + tw > window.innerWidth - 12) left = Math.max(12, r.left - tw - 10);
+  if (top + th > window.innerHeight - 12) top = Math.max(12, window.innerHeight - th - 12);
+  if (top < 12) top = 12;
+  floatingTip.style.left = `${left}px`;
+  floatingTip.style.top = `${top}px`;
+}
+function hideTip() { floatingTip.style.display = 'none'; }
+
+for (const tip of document.querySelectorAll('.tip')) {
+  tip.addEventListener('mouseenter', () => showTip(tip));
+  tip.addEventListener('mouseleave', hideTip);
+  tip.addEventListener('focus', () => showTip(tip));
+  tip.addEventListener('blur', hideTip);
+}
+document.querySelector('.sidebar')?.addEventListener('scroll', hideTip, { passive: true });
+
+pollStatus();
+setInterval(pollStatus, 2000);
+</script>
+</body>
+</html>
